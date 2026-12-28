@@ -1,0 +1,37 @@
+[package]
+name = "xlsx-parser"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+roxmltree = "0.20"
+quick-xml = "0.41"
+ooxml-common = { path = "../ooxml-common" }
+xlsx-model = { path = "../xlsx-model" }
+
+[dev-dependencies]
+# Test-only GFM parser used to prove projected document text forms no Markdown
+# structure; never linked into the WASM build.
+ooxml-common = { path = "../ooxml-common", features = ["gfm-check"] }
+
+# `-Oz` optimizes the wasm binary for size (over the default `-O`), shrinking
+# the artifact browsers download. wasm-pack runs this pass after wasm-bindgen.
+[package.metadata.wasm-pack.profile.release]
+# Repeat the same size pass until it stops shrinking; keep LLVM opt-level="s"
+# to avoid the parse-time cost of compiling all Rust code with opt-level="z".
+# Unlimited, wasm-opt merges every function with one caller into that caller,
+# up to 230 KB in one function. An engine compiles a function whole on its first
+# call and again when a loop in it runs hot, so opening a small workbook compiled
+# the readers of features it does not hold. LLVM has already inlined the calls
+# worth it; the limit (in instructions) keeps the rest apart, which also
+# compresses 7 % smaller.
+wasm-opt = ["-Oz", "--converge", "--one-caller-inline-max-function-size=20"]
+
+[package.metadata.wasm-pack.profile.release.wasm-bindgen]
+omit-default-module-path = true

@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
-members = ["crates/miruoffice-core"]
+members = [
+    "crates/miruoffice-core",
+    "crates/ooxml-common",
+    "crates/xlsx-model",
+    "crates/xlsx-parser",
+    "crates/docx-model",
+    "crates/docx-parser",
+    "crates/pptx-model",
+    "crates/pptx-parser",
+]
 
 [workspace.package]
 edition = "2024"
