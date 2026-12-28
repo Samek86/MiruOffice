@@ -253,12 +253,24 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
         (window.into(), width, height)
     } else {
         let loaded = load_workbook_sheet(&args.file, args.sheet)?;
+        let current = args.sheet.unwrap_or(1).saturating_sub(1);
+        let mut others = Vec::new();
+        for (index, name, _) in &loaded.sheets {
+            if *index as usize == current {
+                continue;
+            }
+            if let Ok(sheet) = xlsx_parser::parse_sheet_model_native(&loaded.bytes, *index, name) {
+                others.push(sheet);
+            }
+        }
+        let other_refs: Vec<&xlsx_model::Worksheet> = others.iter().collect();
         let (list, _) = layout_sheet_with(
             &loaded.worksheet,
             &measurer,
             LayoutContext {
                 styles: Some(&loaded.styles),
                 shared_strings: &loaded.shared_strings,
+                other_sheets: &other_refs,
             },
         );
         let page = list

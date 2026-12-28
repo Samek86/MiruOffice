@@ -313,10 +313,10 @@ pub fn emit_lines(
             cx - line.width * 0.5
         } else {
             match align_h {
-                "center" | "ctr" => {
-                    box_rect.origin.x + ((box_rect.width - line.width) * 0.5).max(0.0)
-                }
-                "right" | "r" => box_rect.origin.x + (box_rect.width - line.width).max(0.0),
+                // Allow a negative offset so right/center overflow can start
+                // left of the cell; the spill clip keeps it inside empty neighbours.
+                "center" | "ctr" => box_rect.origin.x + (box_rect.width - line.width) * 0.5,
+                "right" | "r" => box_rect.origin.x + box_rect.width - line.width,
                 _ => box_rect.origin.x,
             }
         };

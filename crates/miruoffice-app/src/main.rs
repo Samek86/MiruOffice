@@ -294,6 +294,7 @@ impl Viewer {
             LayoutContext {
                 styles,
                 shared_strings: &self.shared_strings,
+                other_sheets: &[],
             },
         );
         if let Some(view) = &self.sheet_view {

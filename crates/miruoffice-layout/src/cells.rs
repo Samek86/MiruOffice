@@ -3,6 +3,7 @@ use xlsx_model::{Border, BorderEdge, Cell, CellXf, Fill, Font, SharedString, Sty
 
 use crate::cf::{CfPaint, find_cell};
 use crate::color::{GRIDLINE, parse_color, parse_color_str};
+use crate::formula::{FormulaCache, FormulaValue};
 use crate::geometry::SheetGrid;
 use crate::measure::TextMeasurer;
 use crate::text::{
@@ -232,6 +233,7 @@ pub fn draw_text(
     grid: &SheetGrid,
     lookup: &StyleLookup<'_>,
     cf: &std::collections::BTreeMap<(u32, u32), CfPaint>,
+    formulas: &FormulaCache,
     measurer: &dyn TextMeasurer,
 ) {
     let hyperlinks: std::collections::BTreeSet<(u32, u32)> =
@@ -248,7 +250,7 @@ pub fn draw_text(
         let Some(cell) = find_cell(ws, row, col) else {
             return;
         };
-        let (text, rich) = formatted_cell_text(ws, lookup, cell);
+        let (mut text, rich) = formatted_cell_text(ws, lookup, cell, formulas);
         if text.is_empty() {
             return;
         }
@@ -285,19 +287,19 @@ pub fn draw_text(
             color = crate::color::HYPERLINK;
         }
         let underline = is_link || font_rec.is_some_and(|f| f.underline);
-        let mut runs = runs_from_cell(&text, rich.as_deref(), &font, color, underline);
-
-        let align_h = horizontal_align(xf, cell);
+        let numeric = is_number(cell, formulas);
+        let align_h = horizontal_align(xf, numeric);
         let align_v = xf.and_then(|x| x.align_v.as_deref()).unwrap_or("bottom");
         let wrap = xf.is_some_and(|x| x.wrap_text);
+        let shrink = xf.is_some_and(|x| x.shrink_to_fit);
         let indent = xf.and_then(|x| x.indent).unwrap_or(0);
         let indent_pt = indent as f32 * measurer.measure("0", &font) * 3.0;
         let rotation = rotation_degrees(xf.and_then(|x| x.text_rotation));
 
-        let mut box_rect = Rect::new(
+        let box_rect = Rect::new(
             rect.origin.x
                 + PAD
-                + if align_h == "left" || align_h == "general" && !is_number(cell) {
+                + if align_h == "left" || align_h == "general" && !numeric {
                     indent_pt
                 } else {
                     0.0
@@ -307,27 +309,43 @@ pub fn draw_text(
             (rect.height - 2.0).max(0.0),
         );
 
-        if xf.is_some_and(|x| x.shrink_to_fit) {
+        let stacked = xf.and_then(|x| x.text_rotation) == Some(255);
+        let rotated = rotation.abs() > 0.05;
+        let needed = measurer.measure(&text, &font);
+        // Numbers and dates never spill; a too-narrow cell shows ### instead.
+        if numeric && !wrap && !shrink && needed > box_rect.width {
+            text = hash_fill(box_rect.width, &font, measurer);
+        }
+        let mut runs = runs_from_cell(&text, rich.as_deref(), &font, color, underline);
+        if shrink {
             shrink_to_fit(&mut runs, box_rect.width, measurer);
         }
 
-        let stacked = xf.and_then(|x| x.text_rotation) == Some(255);
-        let rotated = rotation.abs() > 0.05;
-        let overflow = !wrap
+        let can_spill = !wrap
+            && !shrink
             && !stacked
             && !rotated
-            && (align_h == "left" || align_h == "general" && !is_number(cell))
-            && span.1 == span.3;
-        if overflow {
-            let needed = runs
-                .iter()
-                .map(|run| measurer.measure(&run.text, &run.font))
-                .sum::<f32>();
-            let extra = overflow_width(ws, grid, lookup, row, col, needed - box_rect.width);
-            box_rect.width += extra;
+            && !numeric
+            && span.1 == span.3
+            && needed > box_rect.width;
+        let clip_rect = if can_spill {
+            spill_clip_rect(
+                &SpillCtx {
+                    ws,
+                    grid,
+                    lookup,
+                    formulas,
+                },
+                row,
+                col,
+                rect,
+                align_h,
+                needed,
+            )
         } else {
-            cmds.push(DrawCmd::PushClip { rect });
-        }
+            rect
+        };
+        cmds.push(DrawCmd::PushClip { rect: clip_rect });
 
         if stacked {
             emit_stacked(cmds, &runs, box_rect, align_h, align_v, measurer);
@@ -336,9 +354,7 @@ pub fn draw_text(
             emit_lines(cmds, &lines, box_rect, align_h, align_v, rotation, measurer);
         }
 
-        if !overflow {
-            cmds.push(DrawCmd::PopClip);
-        }
+        cmds.push(DrawCmd::PopClip);
     });
 }
 
@@ -372,39 +388,186 @@ pub fn draw_comments_and_links(cmds: &mut Vec<DrawCmd>, ws: &Worksheet, grid: &S
     }
 }
 
-fn overflow_width(
-    ws: &Worksheet,
-    grid: &SheetGrid,
-    lookup: &StyleLookup<'_>,
+fn hash_fill(width: f32, font: &FontSpec, measurer: &dyn TextMeasurer) -> String {
+    let hash_w = measurer.measure("#", font).max(0.1);
+    let count = ((width / hash_w).floor() as usize).max(1);
+    "#".repeat(count)
+}
+
+struct SpillCtx<'a> {
+    ws: &'a Worksheet,
+    grid: &'a SheetGrid,
+    lookup: &'a StyleLookup<'a>,
+    formulas: &'a FormulaCache,
+}
+
+fn spill_clip_rect(
+    ctx: &SpillCtx<'_>,
     row: u32,
     col: u32,
+    cell_rect: Rect,
+    align_h: &str,
     needed: f32,
-) -> f32 {
+) -> Rect {
+    let extra_needed = (needed - (cell_rect.width - PAD * 2.0)).max(0.0);
+    let (left_extra, right_extra) = match align_h {
+        "right" => (spill_extent(ctx, row, col, extra_needed, false), 0.0),
+        "center" => center_spill(ctx, row, col, extra_needed),
+        _ => (0.0, spill_extent(ctx, row, col, extra_needed, true)),
+    };
+    Rect::new(
+        cell_rect.origin.x - left_extra,
+        cell_rect.origin.y,
+        cell_rect.width + left_extra + right_extra,
+        cell_rect.height,
+    )
+}
+
+fn center_spill(ctx: &SpillCtx<'_>, row: u32, col: u32, needed: f32) -> (f32, f32) {
+    let left_cols = collect_spill_cols(ctx, row, col, false);
+    let right_cols = collect_spill_cols(ctx, row, col, true);
+    let mut left = 0.0;
+    let mut right = 0.0;
+    let mut li = 0usize;
+    let mut ri = 0usize;
+    while left + right < needed {
+        let can_l = li < left_cols.len();
+        let can_r = ri < right_cols.len();
+        if !can_l && !can_r {
+            break;
+        }
+        if can_l && (!can_r || left <= right) {
+            left += left_cols[li];
+            li += 1;
+        } else {
+            right += right_cols[ri];
+            ri += 1;
+        }
+    }
+    (left, right)
+}
+
+fn spill_extent(ctx: &SpillCtx<'_>, row: u32, col: u32, needed: f32, to_right: bool) -> f32 {
     if needed <= 0.0 {
         return 0.0;
     }
-    let mut extra = 0.0;
-    let mut c = col + 1;
-    // Continue into empty neighbours, including default-width columns past the
-    // used range, until the run fits or a non-empty cell blocks it.
-    while extra < needed && c <= crate::geometry::MAX_COL {
-        let width = grid.col_width_or_default(c);
-        if width <= 0.0 {
-            c += 1;
-            continue;
-        }
-        if c <= grid.max_col
-            && let Some(cell) = find_cell(ws, row, c)
-        {
-            let (text, _) = formatted_cell_text(ws, lookup, cell);
-            if !text.is_empty() {
+    collect_spill_cols(ctx, row, col, to_right)
+        .into_iter()
+        .scan(0.0, |extra, width| {
+            if *extra >= needed {
+                None
+            } else {
+                *extra += width;
+                Some(width)
+            }
+        })
+        .sum()
+}
+
+fn collect_spill_cols(ctx: &SpillCtx<'_>, row: u32, col: u32, to_right: bool) -> Vec<f32> {
+    let mut widths = Vec::new();
+    let mut c = col;
+    loop {
+        if to_right {
+            if c >= crate::geometry::MAX_COL {
                 break;
             }
+            c += 1;
+        } else {
+            if c <= 1 {
+                break;
+            }
+            c -= 1;
         }
-        extra += width;
-        c += 1;
+        let width = ctx.grid.col_width_or_default(c);
+        // Hidden columns have zero width and are skipped, not treated as blockers.
+        if width <= 0.0 {
+            continue;
+        }
+        if neighbour_blocks_spill(ctx, row, c) {
+            break;
+        }
+        widths.push(width);
+        if widths.iter().sum::<f32>() > 10_000.0 {
+            break;
+        }
     }
-    extra
+    widths
+}
+
+fn neighbour_blocks_spill(ctx: &SpillCtx<'_>, row: u32, col: u32) -> bool {
+    if merge_span(ctx.ws, row, col).is_some() {
+        return true;
+    }
+    if let Some(cell) = find_cell(ctx.ws, row, col) {
+        let (text, _) = formatted_cell_text(ctx.ws, ctx.lookup, cell, ctx.formulas);
+        if !text.is_empty() {
+            return true;
+        }
+        if cell_is_formatted_empty(ctx.ws, ctx.lookup, cell) {
+            return true;
+        }
+    } else if column_style_blocks(ctx.ws, ctx.lookup, col) {
+        return true;
+    }
+    false
+}
+
+fn cell_is_formatted_empty(ws: &Worksheet, lookup: &StyleLookup<'_>, cell: &Cell) -> bool {
+    if cell.style_index.is_some() {
+        return true;
+    }
+    fill_or_border_present(ws, lookup, cell)
+}
+
+fn column_style_blocks(ws: &Worksheet, lookup: &StyleLookup<'_>, col: u32) -> bool {
+    let Some(styles) = lookup.styles else {
+        return false;
+    };
+    let Some(idx) = column_style(ws, col) else {
+        return false;
+    };
+    let Some(xf) = styles.cell_xfs.get(idx as usize) else {
+        return false;
+    };
+    fill_visible(styles.fills.get(xf.fill_id as usize))
+        || border_visible(styles.borders.get(xf.border_id as usize))
+}
+
+fn fill_or_border_present(ws: &Worksheet, lookup: &StyleLookup<'_>, cell: &Cell) -> bool {
+    let Some(styles) = lookup.styles else {
+        return false;
+    };
+    fill_visible(resolved_fill(ws, lookup, cell).or_else(|| {
+        resolved_xf(ws, lookup, cell).and_then(|xf| styles.fills.get(xf.fill_id as usize))
+    })) || border_visible(resolved_border(ws, lookup, cell))
+}
+
+fn fill_visible(fill: Option<&Fill>) -> bool {
+    let Some(fill) = fill else {
+        return false;
+    };
+    if fill.gradient.is_some() {
+        return true;
+    }
+    !matches!(fill.pattern_type.as_str(), "none" | "")
+}
+
+fn border_visible(border: Option<&Border>) -> bool {
+    let Some(border) = border else {
+        return false;
+    };
+    [
+        border.left.as_ref(),
+        border.right.as_ref(),
+        border.top.as_ref(),
+        border.bottom.as_ref(),
+        border.diagonal_up.as_ref(),
+        border.diagonal_down.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|edge| edge.style != "none" && !edge.style.is_empty())
 }
 
 fn for_each_origin_cell(ws: &Worksheet, mut f: impl FnMut(u32, u32, (u32, u32, u32, u32))) {
@@ -467,6 +630,7 @@ fn formatted_cell_text(
     ws: &Worksheet,
     lookup: &StyleLookup<'_>,
     cell: &Cell,
+    formulas: &FormulaCache,
 ) -> (String, Option<Vec<xlsx_model::Run>>) {
     let xf = resolved_xf(ws, lookup, cell);
     let num_fmt_id = xf.map(|x| x.num_fmt_id).unwrap_or(0);
@@ -477,6 +641,11 @@ fn formatted_cell_text(
             .find(|fmt| fmt.num_fmt_id == num_fmt_id)
             .map(|fmt| fmt.format_code.as_str())
     });
+    if matches!(cell.value, xlsx_model::CellValue::Empty)
+        && let Some(value) = formulas.get(cell.row, cell.col)
+    {
+        return (formula_display(value, ws, custom, num_fmt_id), None);
+    }
     cell_display_text_formatted(
         &cell.value,
         lookup.shared,
@@ -485,6 +654,29 @@ fn formatted_cell_text(
         num_fmt_id,
         ws.date1904,
     )
+}
+
+fn formula_display(
+    value: &FormulaValue,
+    ws: &Worksheet,
+    custom: Option<&str>,
+    num_fmt_id: u32,
+) -> String {
+    let code = crate::numfmt::resolve_format_code(num_fmt_id, custom);
+    match value {
+        FormulaValue::Empty => String::new(),
+        FormulaValue::Number(n) => {
+            if !ws.show_zeros && *n == 0.0 {
+                String::new()
+            } else {
+                crate::numfmt::format_number(*n, &code, ws.date1904)
+            }
+        }
+        FormulaValue::Text(s) => crate::numfmt::format_text(s, &code),
+        FormulaValue::Bool(true) => "TRUE".into(),
+        FormulaValue::Bool(false) => "FALSE".into(),
+        FormulaValue::Error(e) => e.clone(),
+    }
 }
 
 fn resolved_xf<'a>(ws: &Worksheet, lookup: &'a StyleLookup<'a>, cell: &Cell) -> Option<&'a CellXf> {
@@ -642,7 +834,7 @@ fn border_style(style: &str) -> (f32, Vec<f32>) {
     }
 }
 
-fn horizontal_align(xf: Option<&CellXf>, cell: &Cell) -> &'static str {
+fn horizontal_align(xf: Option<&CellXf>, numeric: bool) -> &'static str {
     match xf.and_then(|x| x.align_h.as_deref()) {
         Some("center") => "center",
         Some("right") => "right",
@@ -650,7 +842,7 @@ fn horizontal_align(xf: Option<&CellXf>, cell: &Cell) -> &'static str {
         Some("justify") | Some("distributed") | Some("centerContinuous") => "center",
         Some("fill") => "left",
         _ => {
-            if is_number(cell) {
+            if numeric {
                 "right"
             } else {
                 "left"
@@ -659,8 +851,14 @@ fn horizontal_align(xf: Option<&CellXf>, cell: &Cell) -> &'static str {
     }
 }
 
-fn is_number(cell: &Cell) -> bool {
-    matches!(cell.value, xlsx_model::CellValue::Number { .. })
+fn is_number(cell: &Cell, formulas: &FormulaCache) -> bool {
+    if matches!(cell.value, xlsx_model::CellValue::Number { .. }) {
+        return true;
+    }
+    matches!(
+        formulas.get(cell.row, cell.col),
+        Some(FormulaValue::Number(_))
+    )
 }
 
 fn parse_a1(cref: &str) -> Option<(u32, u32)> {

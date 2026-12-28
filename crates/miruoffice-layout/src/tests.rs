@@ -275,6 +275,7 @@ fn alignment_positions() {
         LayoutContext {
             styles: Some(&styles),
             shared_strings: &[],
+            other_sheets: &[],
         },
     );
     let grid = SheetGrid::build(&ws, &ApproxMeasurer);
@@ -328,6 +329,7 @@ fn wrap_line_count() {
         LayoutContext {
             styles: Some(&styles),
             shared_strings: &[],
+            other_sheets: &[],
         },
     );
     let lines = list.pages[0]
@@ -514,6 +516,7 @@ fn double_border_draws_two_strokes() {
         LayoutContext {
             styles: Some(&styles),
             shared_strings: &[],
+            other_sheets: &[],
         },
     );
     let grid = SheetGrid::build(&ws, &ApproxMeasurer);
@@ -660,6 +663,7 @@ fn cf_top10_and_expression() {
         LayoutContext {
             styles: Some(&styles),
             shared_strings: &[],
+            other_sheets: &[],
         },
     );
     let nine = list.pages[0].commands.iter().find_map(|c| match c {
@@ -814,6 +818,7 @@ fn stacked_rotation_255_places_one_glyph_per_line() {
         LayoutContext {
             styles: Some(&styles),
             shared_strings: &[],
+            other_sheets: &[],
         },
     );
     let glyphs: Vec<_> = list.pages[0]
@@ -875,6 +880,7 @@ fn rotated_text_pivots_around_cell_center() {
         LayoutContext {
             styles: Some(&styles),
             shared_strings: &[],
+            other_sheets: &[],
         },
     );
     let run = list.pages[0]
@@ -913,5 +919,311 @@ fn rotated_text_pivots_around_cell_center() {
         run.origin.y > cy + width * 0.3,
         "90° origin should sit toward the bottom of the cell: origin={:?} cy={cy} width={width}",
         run.origin
+    );
+}
+
+fn clip_rects(list: &miruoffice_core::DisplayList) -> Vec<miruoffice_core::Rect> {
+    list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::PushClip { rect } => Some(*rect),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_runs(list: &miruoffice_core::DisplayList) -> Vec<&miruoffice_core::TextRun> {
+    list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::Text(run) => Some(run),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn overflow_left_spills_three_empty_cells() {
+    let mut ws = blank_sheet();
+    for col in 1..=4 {
+        ws.col_widths.insert(col, 4.0);
+    }
+    ws.rows.push(row_with(
+        1,
+        vec![text_cell(1, 1, "LEFTSPILLTEXTTHATNEEDSTHREE")],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    let three = grid.col_width(1) + grid.col_width(2) + grid.col_width(3) + grid.col_width(4);
+    assert!(
+        clip.width + 0.5 >= three.min(clip.width + 20.0) && clip.width > grid.col_width(1) + 1.0,
+        "left spill should cover neighbouring empty cells, clip={clip:?} col={}",
+        grid.col_width(1)
+    );
+    assert!(
+        clip.right() + 0.5 >= grid.col_left(4) + grid.col_width(4) - 0.5
+            || clip.width > grid.col_width(1) * 2.5,
+        "left spill should reach across about three neighbours, clip={clip:?}"
+    );
+    assert!(
+        text_runs(&list)
+            .iter()
+            .any(|r| r.text.contains("LEFTSPILL")),
+        "spilled text should be drawn"
+    );
+}
+
+#[test]
+fn overflow_stops_at_nonempty_blocker() {
+    let mut ws = blank_sheet();
+    for col in 1..=4 {
+        ws.col_widths.insert(col, 6.0);
+    }
+    ws.rows.push(row_with(
+        1,
+        vec![
+            text_cell(1, 1, "BLOCKEDSPILLTEXTLONG"),
+            text_cell(1, 3, "STOP"),
+        ],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    let blocker = grid.col_left(3);
+    assert!(
+        (clip.right() - blocker).abs() < 1.0,
+        "spill must clip at blocker edge {blocker}, clip={clip:?}"
+    );
+}
+
+#[test]
+fn overflow_right_aligned_spills_left() {
+    let mut ws = blank_sheet();
+    for col in 1..=4 {
+        ws.col_widths.insert(col, 4.0);
+    }
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default()],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                align_h: Some("right".into()),
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let mut cell = text_cell(1, 4, "RIGHTSPILLTEXTLONG");
+    cell.style_index = Some(1);
+    ws.rows.push(row_with(1, vec![cell]));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+            other_sheets: &[],
+        },
+    );
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    assert!(
+        clip.origin.x + 0.5 < grid.col_left(4),
+        "right-aligned text should spill left, clip={clip:?} col4={}",
+        grid.col_left(4)
+    );
+    let run = text_runs(&list)
+        .into_iter()
+        .find(|r| r.text.contains("RIGHTSPILL"))
+        .expect("right spill run");
+    assert!(
+        run.origin.x + 0.5 < grid.col_left(4),
+        "right-aligned overflow must start left of the cell, origin={}",
+        run.origin.x
+    );
+}
+
+#[test]
+fn overflow_center_spills_both_sides() {
+    let mut ws = blank_sheet();
+    for col in 1..=5 {
+        ws.col_widths.insert(col, 4.0);
+    }
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default()],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                align_h: Some("center".into()),
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let mut cell = text_cell(1, 3, "CENTERSPILLTEXTLONG");
+    cell.style_index = Some(1);
+    ws.rows.push(row_with(1, vec![cell]));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+            other_sheets: &[],
+        },
+    );
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    assert!(
+        clip.origin.x + 0.5 < grid.col_left(3),
+        "center spill should extend left, clip={clip:?}"
+    );
+    assert!(
+        clip.right() > grid.col_left(3) + grid.col_width(3) + 0.5,
+        "center spill should extend right, clip={clip:?}"
+    );
+    let run = text_runs(&list)
+        .into_iter()
+        .find(|r| r.text.contains("CENTERSPILL"))
+        .expect("center spill run");
+    assert!(
+        run.origin.x + 0.5 < grid.col_left(3),
+        "center overflow must start left of the cell, origin={}",
+        run.origin.x
+    );
+}
+
+#[test]
+fn narrow_number_shows_hashes() {
+    let mut ws = blank_sheet();
+    ws.col_widths.insert(1, 2.0);
+    ws.rows
+        .push(row_with(1, vec![number_cell(1, 1, 123456789.0)]));
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let texts: Vec<_> = text_runs(&list).iter().map(|r| r.text.clone()).collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.chars().all(|c| c == '#') && !t.is_empty()),
+        "too-narrow number should render as ###, got {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("123")),
+        "number digits must not spill, got {texts:?}"
+    );
+}
+
+#[test]
+fn formatted_empty_neighbour_blocks_spill() {
+    let mut ws = blank_sheet();
+    for col in 1..=4 {
+        ws.col_widths.insert(col, 6.0);
+    }
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![
+            xlsx_model::Fill::default(),
+            xlsx_model::Fill {
+                pattern_type: "solid".into(),
+                fg_color: Some("#FFFF00".into()),
+                bg_color: None,
+                gradient: None,
+            },
+        ],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                fill_id: 1,
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let mut blocker = text_cell(1, 3, "");
+    blocker.style_index = Some(1);
+    blocker.value = CellValue::Empty;
+    ws.rows.push(row_with(
+        1,
+        vec![text_cell(1, 1, "FORMATBLOCKSPILLTEXT"), blocker],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+            other_sheets: &[],
+        },
+    );
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    let blocker_x = grid.col_left(3);
+    assert!(
+        (clip.right() - blocker_x).abs() < 1.0,
+        "formatted empty cell must block spill at {blocker_x}, clip={clip:?}"
+    );
+}
+
+#[test]
+fn uncached_formula_values_are_drawn() {
+    let mut ws = blank_sheet();
+    ws.rows.push(row_with(
+        1,
+        vec![
+            number_cell(1, 1, 2.0),
+            number_cell(1, 2, 3.0),
+            Cell {
+                col: 3,
+                row: 1,
+                value: CellValue::Empty,
+                style_index: None,
+                formula: Some("A1+B1".into()),
+                show_phonetic: false,
+            },
+        ],
+    ));
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let texts: Vec<_> = text_runs(&list).iter().map(|r| r.text.clone()).collect();
+    assert!(
+        texts.iter().any(|t| t == "5"),
+        "formula result should display, got {texts:?}"
     );
 }

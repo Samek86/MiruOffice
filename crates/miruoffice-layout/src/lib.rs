@@ -8,6 +8,7 @@ mod cf;
 mod chart;
 mod color;
 mod docx;
+mod formula;
 mod geometry;
 mod measure;
 mod numfmt;
@@ -22,6 +23,7 @@ pub use pptx::layout_presentation;
 use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, FontSpec, Page, Rect};
 use xlsx_model::{SharedString, Styles, Worksheet};
 
+pub use formula::{FormulaCache, FormulaValue, evaluate_formula, evaluate_missing};
 pub use geometry::{AnchorBox, SheetGrid};
 pub use measure::{ApproxMeasurer, TextMeasurer};
 pub use miruoffice_core::FontSpec as LayoutFontSpec;
@@ -46,6 +48,8 @@ use shapes::draw_shape;
 pub struct LayoutContext<'a> {
     pub styles: Option<&'a Styles>,
     pub shared_strings: &'a [SharedString],
+    /// Sibling worksheets used for cross-sheet formula references.
+    pub other_sheets: &'a [&'a Worksheet],
 }
 
 /// Lay out `ws` with default styles (geometry, gridlines, values, drawings).
@@ -74,12 +78,13 @@ pub fn layout_sheet_with(
         styles: ctx.styles,
         shared: ctx.shared_strings,
     };
+    let formulas = formula::evaluate_missing(ws, ctx.other_sheets, ctx.shared_strings);
     let dxfs = ctx.styles.map(|s| s.dxfs.as_slice()).unwrap_or(&[]);
     let cf = evaluate_cf(ws, &grid, dxfs, ctx.shared_strings);
 
     draw_fills(&mut cmds, ws, &grid, &lookup, &cf);
     draw_borders(&mut cmds, ws, &grid, &lookup);
-    draw_text(&mut cmds, ws, &grid, &lookup, &cf, m);
+    draw_text(&mut cmds, ws, &grid, &lookup, &cf, &formulas, m);
     draw_images(&mut cmds, ws, &grid);
     draw_shapes(&mut cmds, ws, &grid, m, &mut unknown);
     draw_charts(&mut cmds, ws, &grid, m);
