@@ -3291,6 +3291,8 @@ dependencies = [
  "miruoffice-core",
  "miruoffice-gpui",
  "miruoffice-layout",
+ "pptx-model",
+ "pptx-parser",
  "serde_json",
  "xlsx-model",
  "xlsx-parser",
@@ -3318,6 +3320,8 @@ dependencies = [
  "docx-parser",
  "miruoffice-core",
  "ooxml-common",
+ "pptx-model",
+ "pptx-parser",
  "xlsx-model",
  "xlsx-parser",
 ]

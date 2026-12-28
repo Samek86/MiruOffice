@@ -17,9 +17,9 @@ use gpui::{
 };
 use miruoffice_core::{DisplayList, Format};
 use miruoffice_gpui::{GpuiMeasurer, PaintPage, SheetView, decode_image, paint_page};
-use miruoffice_layout::{LayoutContext, layout_document, layout_sheet_with};
+use miruoffice_layout::{LayoutContext, layout_document, layout_presentation, layout_sheet_with};
 
-use crate::{load_document, load_workbook_sheet};
+use crate::{load_deck, load_document, load_workbook_sheet};
 
 const MAX_CAPTURE_W: f32 = 2400.0;
 const MAX_CAPTURE_H: f32 = 1800.0;
@@ -39,18 +39,19 @@ pub fn print_help() {
 MiruOffice viewer
 
 Usage:
-  miruoffice [file.docx|file.xlsx]
+  miruoffice [file.docx|file.xlsx|file.pptx]
   miruoffice --capture <out.png> [--sheet N] [--page N] [--zoom F] <file>
   miruoffice --help
 
-Capture mode paints one worksheet or Word page to a PNG for fidelity testing.
+Capture mode paints one worksheet, Word page, or PowerPoint slide to a PNG
+for fidelity testing.
   --capture PATH   write the PNG here
   --sheet N        1-based sheet index (default: first sheet)
-  --page N         1-based Word page index (default: first page)
+  --page N         1-based Word page or PowerPoint slide index (default: first)
   --zoom F         paint zoom (default: 1)
 
-The PNG is the sheet or page surface at the given zoom, capped at 2400x1800,
-on a white background.
+The PNG is the sheet, page, or slide surface at the given zoom, capped at
+2400x1800, on a white background.
 
 Offscreen: GPUI HeadlessAppContext + wgpu, no window.
 If offscreen rendering is unavailable, capture re-runs itself under
@@ -185,6 +186,10 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
         Format::from_extension(&ext),
         Some(Format::Docx | Format::Docm)
     );
+    let is_pptx = matches!(
+        Format::from_extension(&ext),
+        Some(Format::Pptx | Format::Pptm)
+    );
 
     let platform = gpui_platform::current_platform(true);
     let text_system = platform.text_system();
@@ -201,6 +206,32 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
         let page = list.pages.get(page_index).ok_or_else(|| {
             format!(
                 "page {} is out of range ({} pages)",
+                page_index + 1,
+                list.pages.len()
+            )
+        })?;
+        let width = (page.width * zoom).ceil().clamp(1.0, MAX_CAPTURE_W);
+        let height = (page.height * zoom).ceil().clamp(1.0, MAX_CAPTURE_H);
+        let mut page_list = list.clone();
+        page_list.pages = vec![page.clone()];
+        let images = loaded.images.clone();
+        let window = cx
+            .open_window(size(px(width), px(height)), |_, cx| {
+                cx.new(|_| CapturePage {
+                    list: page_list,
+                    images,
+                    zoom,
+                })
+            })
+            .map_err(|e| format!("open headless window: {e}"))?;
+        (window.into(), width, height)
+    } else if is_pptx {
+        let loaded = load_deck(&args.file)?;
+        let list = layout_presentation(&loaded.presentation, &measurer);
+        let page_index = args.page.unwrap_or(1).saturating_sub(1);
+        let page = list.pages.get(page_index).ok_or_else(|| {
+            format!(
+                "slide {} is out of range ({} slides)",
                 page_index + 1,
                 list.pages.len()
             )

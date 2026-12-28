@@ -10,10 +10,12 @@ mod docx;
 mod geometry;
 mod measure;
 mod numfmt;
+mod pptx;
 mod shapes;
 mod text;
 
 pub use docx::layout_document;
+pub use pptx::layout_presentation;
 
 use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, FontSpec, Page, Point, Rect};
 use xlsx_model::{SharedString, Styles, Worksheet};

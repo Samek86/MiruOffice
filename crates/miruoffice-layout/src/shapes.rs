@@ -216,6 +216,10 @@ fn is_line_preset(name: &str) -> bool {
     )
 }
 
+fn adj_frac(adj: &[Option<f64>], index: usize, default: f64) -> f32 {
+    (adj.get(index).and_then(|v| *v).unwrap_or(default) as f32 / 100000.0).clamp(0.0, 1.0)
+}
+
 pub fn preset_path(name: &str, rect: Rect, adj: &[Option<f64>]) -> Vec<PathSeg> {
     let x = rect.origin.x;
     let y = rect.origin.y;
@@ -363,11 +367,46 @@ pub fn preset_path(name: &str, rect: Rect, adj: &[Option<f64>]) -> Vec<PathSeg> 
         "line" | "straightConnector1" => {
             vec![PathSeg::MoveTo(r(0.0, 0.0)), PathSeg::LineTo(r(1.0, 1.0))]
         }
-        "bentConnector2" | "bentConnector3" | "bentConnector4" | "bentConnector5" => vec![
+        // OOXML preset bent connectors. Path geometry from ECMA-376 preset
+        // definitions (also in silurus presets.json). MIT, already noticed.
+        "bentConnector2" => vec![
             PathSeg::MoveTo(r(0.0, 0.0)),
             PathSeg::LineTo(r(1.0, 0.0)),
             PathSeg::LineTo(r(1.0, 1.0)),
         ],
+        "bentConnector3" => {
+            let a = adj_frac(adj, 0, 50000.0);
+            vec![
+                PathSeg::MoveTo(r(0.0, 0.0)),
+                PathSeg::LineTo(r(a, 0.0)),
+                PathSeg::LineTo(r(a, 1.0)),
+                PathSeg::LineTo(r(1.0, 1.0)),
+            ]
+        }
+        "bentConnector4" => {
+            let a1 = adj_frac(adj, 0, 50000.0);
+            let a2 = adj_frac(adj, 1, 50000.0);
+            vec![
+                PathSeg::MoveTo(r(0.0, 0.0)),
+                PathSeg::LineTo(r(a1, 0.0)),
+                PathSeg::LineTo(r(a1, a2)),
+                PathSeg::LineTo(r(1.0, a2)),
+                PathSeg::LineTo(r(1.0, 1.0)),
+            ]
+        }
+        "bentConnector5" => {
+            let a1 = adj_frac(adj, 0, 50000.0);
+            let a2 = adj_frac(adj, 1, 50000.0);
+            let a3 = adj_frac(adj, 2, 50000.0);
+            vec![
+                PathSeg::MoveTo(r(0.0, 0.0)),
+                PathSeg::LineTo(r(a1, 0.0)),
+                PathSeg::LineTo(r(a1, a2)),
+                PathSeg::LineTo(r(a3, a2)),
+                PathSeg::LineTo(r(a3, 1.0)),
+                PathSeg::LineTo(r(1.0, 1.0)),
+            ]
+        }
         "curvedConnector2" | "curvedConnector3" | "curvedConnector4" | "curvedConnector5" => vec![
             PathSeg::MoveTo(r(0.0, 0.0)),
             PathSeg::CubicTo {

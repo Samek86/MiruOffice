@@ -13,8 +13,8 @@ use gpui::{
 use gpui_platform::application;
 use miruoffice_core::DrawCmd;
 use miruoffice_core::Format;
-use miruoffice_gpui::{GpuiMeasurer, PageView, SheetTab, SheetTabBar, SheetView};
-use miruoffice_layout::{LayoutContext, layout_document, layout_sheet_with};
+use miruoffice_gpui::{GpuiMeasurer, PageView, SheetTab, SheetTabBar, SheetView, SlideView};
+use miruoffice_layout::{LayoutContext, layout_document, layout_presentation, layout_sheet_with};
 use xlsx_model::{SharedString as XlsxSharedString, SheetVisibility, Styles, Worksheet};
 
 use styles_json::{shared_strings_from_json, styles_from_json};
@@ -30,6 +30,11 @@ struct PendingDoc {
     images: HashMap<String, Vec<u8>>,
 }
 
+struct PendingDeck {
+    presentation: pptx_model::Presentation,
+    images: HashMap<String, Vec<u8>>,
+}
+
 struct Viewer {
     path: Option<PathBuf>,
     status: SharedString,
@@ -37,6 +42,7 @@ struct Viewer {
     loading: bool,
     sheet_view: Option<Entity<SheetView>>,
     page_view: Option<Entity<PageView>>,
+    slide_view: Option<Entity<SlideView>>,
     tab_bar: Option<Entity<SheetTabBar>>,
     workbook_bytes: Option<Vec<u8>>,
     styles: Option<Styles>,
@@ -45,6 +51,7 @@ struct Viewer {
     active: usize,
     pending_sheet: Option<PendingSheet>,
     pending_doc: Option<PendingDoc>,
+    pending_deck: Option<PendingDeck>,
     sheet_request: u64,
 }
 
@@ -52,12 +59,13 @@ impl Viewer {
     fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut viewer = Self {
             path: path.clone(),
-            status: "ファイルが指定されていません。docx / docm / xlsx / xlsm を開いてください。"
+            status: "ファイルが指定されていません。docx / docm / xlsx / xlsm / pptx / pptm を開いてください。"
                 .into(),
             error: None,
             loading: false,
             sheet_view: None,
             page_view: None,
+            slide_view: None,
             tab_bar: None,
             workbook_bytes: None,
             styles: None,
@@ -66,6 +74,7 @@ impl Viewer {
             active: 0,
             pending_sheet: None,
             pending_doc: None,
+            pending_deck: None,
             sheet_request: 0,
         };
         if let Some(path) = path {
@@ -106,7 +115,14 @@ impl Viewer {
     ) {
         self.loading = false;
         match Format::from_extension(&ext) {
-            Some(Format::Xlsx | Format::Xlsm | Format::Docx | Format::Docm) => {}
+            Some(
+                Format::Xlsx
+                | Format::Xlsm
+                | Format::Docx
+                | Format::Docm
+                | Format::Pptx
+                | Format::Pptm,
+            ) => {}
             Some(_) => {
                 self.error = Some("この形式はまだ表示できません。".into());
                 self.status = self.error.clone().unwrap();
@@ -134,7 +150,9 @@ impl Viewer {
                     images: loaded.images,
                 });
                 self.pending_doc = None;
+                self.pending_deck = None;
                 self.page_view = None;
+                self.slide_view = None;
                 self.error = None;
                 self.status = "".into();
             }
@@ -145,7 +163,24 @@ impl Viewer {
                     images: loaded.images,
                 });
                 self.pending_sheet = None;
+                self.pending_deck = None;
                 self.sheet_view = None;
+                self.slide_view = None;
+                self.tab_bar = None;
+                self.workbook_bytes = None;
+                self.error = None;
+                self.status = "".into();
+            }
+            Ok(LoadedFile::Deck(loaded)) => {
+                let loaded = *loaded;
+                self.pending_deck = Some(PendingDeck {
+                    presentation: loaded.presentation,
+                    images: loaded.images,
+                });
+                self.pending_sheet = None;
+                self.pending_doc = None;
+                self.sheet_view = None;
+                self.page_view = None;
                 self.tab_bar = None;
                 self.workbook_bytes = None;
                 self.error = None;
@@ -156,9 +191,11 @@ impl Viewer {
                 self.status = self.error.clone().unwrap();
                 self.sheet_view = None;
                 self.page_view = None;
+                self.slide_view = None;
                 self.tab_bar = None;
                 self.pending_sheet = None;
                 self.pending_doc = None;
+                self.pending_deck = None;
             }
         }
         cx.notify();
@@ -171,6 +208,13 @@ impl Viewer {
         if let Some(pending) = self.pending_doc.take() {
             if let Err(err) = self.show_parsed_doc(pending, window, cx) {
                 self.error = Some(format!("文書を表示できませんでした: {err}").into());
+                self.status = self.error.clone().unwrap();
+            }
+            return;
+        }
+        if let Some(pending) = self.pending_deck.take() {
+            if let Err(err) = self.show_parsed_deck(pending, window, cx) {
+                self.error = Some(format!("スライドを表示できませんでした: {err}").into());
                 self.status = self.error.clone().unwrap();
             }
             return;
@@ -302,6 +346,31 @@ impl Viewer {
         }
         Ok(())
     }
+
+    fn show_parsed_deck(
+        &mut self,
+        pending: PendingDeck,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let measurer = GpuiMeasurer::from_window(window.text_system().clone());
+        let list = layout_presentation(&pending.presentation, &measurer);
+        if let Some(view) = &self.slide_view {
+            view.update(cx, |view, cx| {
+                view.set_display_list(list);
+                view.set_images(pending.images);
+                cx.notify();
+            });
+        } else {
+            let view = cx.new(|cx| {
+                let mut view = SlideView::new(list, cx);
+                view.set_images(pending.images);
+                view
+            });
+            self.slide_view = Some(view);
+        }
+        Ok(())
+    }
 }
 
 impl Render for Viewer {
@@ -327,8 +396,10 @@ impl Render for Viewer {
         if self.loading
             || (self.sheet_view.is_none()
                 && self.page_view.is_none()
+                && self.slide_view.is_none()
                 && self.pending_sheet.is_none()
-                && self.pending_doc.is_none())
+                && self.pending_doc.is_none()
+                && self.pending_deck.is_none())
         {
             let message = self.error.clone().unwrap_or_else(|| self.status.clone());
             root = root.child(
@@ -343,6 +414,9 @@ impl Render for Viewer {
             if let Some(view) = &self.page_view {
                 root = root.child(div().flex_1().child(view.clone()));
             }
+            if let Some(view) = &self.slide_view {
+                root = root.child(div().flex_1().child(view.clone()));
+            }
             if let Some(view) = &self.sheet_view {
                 root = root.child(div().flex_1().child(view.clone()));
             }
@@ -353,15 +427,19 @@ impl Render for Viewer {
                 .page_view
                 .as_ref()
                 .map(|v| v.read(cx).zoom())
+                .or_else(|| self.slide_view.as_ref().map(|v| v.read(cx).zoom()))
                 .or_else(|| self.sheet_view.as_ref().map(|v| v.read(cx).zoom()))
                 .unwrap_or(1.0);
-            root = root.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_color(rgb(0x555555))
-                    .child(format!("{:.0}%", zoom * 100.0)),
-            );
+            let slide_counter = self.slide_view.as_ref().map(|v| {
+                let view = v.read(cx);
+                format!("{} / {}", view.slide_index() + 1, view.slide_count().max(1))
+            });
+            root = root.child(div().px_2().py_1().text_color(rgb(0x555555)).child(
+                match slide_counter {
+                    Some(counter) => format!("{counter}   {:.0}%", zoom * 100.0),
+                    None => format!("{:.0}%", zoom * 100.0),
+                },
+            ));
         }
         root
     }
@@ -395,6 +473,12 @@ fn parse_sheet_with_images(
 enum LoadedFile {
     Workbook(Box<LoadedWorkbook>),
     Document(Box<LoadedDocument>),
+    Deck(Box<LoadedDeck>),
+}
+
+pub(crate) struct LoadedDeck {
+    pub presentation: pptx_model::Presentation,
+    pub images: HashMap<String, Vec<u8>>,
 }
 
 pub(crate) struct LoadedDocument {
@@ -411,6 +495,9 @@ fn load_any(path: &Path) -> Result<LoadedFile, String> {
     match Format::from_extension(&ext) {
         Some(Format::Docx | Format::Docm) => {
             load_document(path).map(|doc| LoadedFile::Document(Box::new(doc)))
+        }
+        Some(Format::Pptx | Format::Pptm) => {
+            load_deck(path).map(|deck| LoadedFile::Deck(Box::new(deck)))
         }
         _ => load_workbook(path).map(|wb| LoadedFile::Workbook(Box::new(wb))),
     }
@@ -436,6 +523,31 @@ pub(crate) fn load_document(path: &Path) -> Result<LoadedDocument, String> {
         }
     }
     Ok(LoadedDocument { document, images })
+}
+
+pub(crate) fn load_deck(path: &Path) -> Result<LoadedDeck, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
+        return Err("file exceeds the size cap".into());
+    }
+    let presentation = pptx_parser::parse_pptx_model_native(&bytes)?;
+    let measurer = miruoffice_layout::ApproxMeasurer;
+    let list = layout_presentation(&presentation, &measurer);
+    let mut images = HashMap::new();
+    for page in &list.pages {
+        for cmd in &page.commands {
+            if let DrawCmd::ImagePath { path, .. } = cmd
+                && !images.contains_key(path)
+                && let Ok(data) = pptx_parser::extract_image(&bytes, path, None, None)
+            {
+                images.insert(path.clone(), data);
+            }
+        }
+    }
+    Ok(LoadedDeck {
+        presentation,
+        images,
+    })
 }
 
 fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
