@@ -18,36 +18,70 @@ pub struct StyleLookup<'a> {
 }
 
 pub fn draw_gridlines(cmds: &mut Vec<DrawCmd>, ws: &Worksheet, grid: &SheetGrid) {
+    draw_gridlines_extent(cmds, ws, grid, grid.max_col, grid.max_row);
+}
+
+/// Draw gridlines over `max_col`/`max_row`, skipping edges that fall inside a merge.
+pub fn draw_gridlines_extent(
+    cmds: &mut Vec<DrawCmd>,
+    ws: &Worksheet,
+    grid: &SheetGrid,
+    max_col: u32,
+    max_row: u32,
+) {
     if !ws.show_gridlines {
         return;
     }
-    let (width, height) = grid.sheet_size();
-    for col in 1..=grid.max_col {
-        let x = grid.col_left(col);
-        cmds.push(DrawCmd::Line {
-            from: Point { x, y: 0.0 },
-            to: Point { x, y: height },
-            color: GRIDLINE,
-            width: 0.5,
-        });
+    let width = grid.col_left_or_default(max_col) + grid.col_width_or_default(max_col);
+    let height = grid.sheet_size().1;
+
+    for col in 1..=max_col {
+        let x = grid.col_left_or_default(col);
+        for row in 1..=max_row.min(grid.max_row) {
+            if merge_covers_vertical_edge(ws, row, col) {
+                continue;
+            }
+            let y0 = grid.row_top(row);
+            let y1 = y0 + grid.row_height(row);
+            if y1 <= y0 {
+                continue;
+            }
+            cmds.push(DrawCmd::Line {
+                from: Point { x, y: y0 },
+                to: Point { x, y: y1 },
+                color: GRIDLINE,
+                width: 0.5,
+            });
+        }
     }
+    let right = width;
     cmds.push(DrawCmd::Line {
-        from: Point { x: width, y: 0.0 },
+        from: Point { x: right, y: 0.0 },
         to: Point {
-            x: width,
+            x: right,
             y: height,
         },
         color: GRIDLINE,
         width: 0.5,
     });
-    for row in 1..=grid.max_row {
+    for row in 1..=max_row.min(grid.max_row) {
         let y = grid.row_top(row);
-        cmds.push(DrawCmd::Line {
-            from: Point { x: 0.0, y },
-            to: Point { x: width, y },
-            color: GRIDLINE,
-            width: 0.5,
-        });
+        for col in 1..=max_col {
+            if merge_covers_horizontal_edge(ws, row, col) {
+                continue;
+            }
+            let x0 = grid.col_left_or_default(col);
+            let x1 = x0 + grid.col_width_or_default(col);
+            if x1 <= x0 {
+                continue;
+            }
+            cmds.push(DrawCmd::Line {
+                from: Point { x: x0, y },
+                to: Point { x: x1, y },
+                color: GRIDLINE,
+                width: 0.5,
+            });
+        }
     }
     cmds.push(DrawCmd::Line {
         from: Point { x: 0.0, y: height },
@@ -58,6 +92,26 @@ pub fn draw_gridlines(cmds: &mut Vec<DrawCmd>, ws: &Worksheet, grid: &SheetGrid)
         color: GRIDLINE,
         width: 0.5,
     });
+}
+
+fn merge_covers_vertical_edge(ws: &Worksheet, row: u32, col: u32) -> bool {
+    // Vertical line on the left of `col` is internal when a merge spans col-1 and col.
+    if col <= 1 {
+        return false;
+    }
+    ws.merge_cells
+        .iter()
+        .any(|m| row >= m.top && row <= m.bottom && m.left < col && m.right >= col)
+}
+
+fn merge_covers_horizontal_edge(ws: &Worksheet, row: u32, col: u32) -> bool {
+    // Horizontal line on the top of `row` is internal when a merge spans row-1 and row.
+    if row <= 1 {
+        return false;
+    }
+    ws.merge_cells
+        .iter()
+        .any(|m| col >= m.left && col <= m.right && m.top < row && m.bottom >= row)
 }
 
 pub fn draw_fills(
@@ -261,7 +315,11 @@ pub fn draw_text(
             && (align_h == "left" || align_h == "general" && !is_number(cell))
             && span.1 == span.3;
         if overflow {
-            let extra = overflow_width(ws, grid, lookup, row, col);
+            let needed = runs
+                .iter()
+                .map(|run| measurer.measure(&run.text, &run.font))
+                .sum::<f32>();
+            let extra = overflow_width(ws, grid, lookup, row, col, needed - box_rect.width);
             box_rect.width += extra;
         } else {
             cmds.push(DrawCmd::PushClip { rect });
@@ -312,21 +370,30 @@ fn overflow_width(
     lookup: &StyleLookup<'_>,
     row: u32,
     col: u32,
+    needed: f32,
 ) -> f32 {
+    if needed <= 0.0 {
+        return 0.0;
+    }
     let mut extra = 0.0;
     let mut c = col + 1;
-    while c <= grid.max_col {
-        if grid.col_width(c) <= 0.0 {
+    // Continue into empty neighbours, including default-width columns past the
+    // used range, until the run fits or a non-empty cell blocks it.
+    while extra < needed && c <= crate::geometry::MAX_COL {
+        let width = grid.col_width_or_default(c);
+        if width <= 0.0 {
             c += 1;
             continue;
         }
-        if let Some(cell) = find_cell(ws, row, c) {
+        if c <= grid.max_col
+            && let Some(cell) = find_cell(ws, row, c)
+        {
             let (text, _) = formatted_cell_text(ws, lookup, cell);
             if !text.is_empty() {
                 break;
             }
         }
-        extra += grid.col_width(c);
+        extra += width;
         c += 1;
     }
     extra
@@ -504,7 +571,9 @@ fn stroke_edge(cmds: &mut Vec<DrawCmd>, edge: Option<&BorderEdge>, from: Point, 
     }
     let (width, dash) = border_style(&edge.style);
     let color = parse_color(edge.color.as_deref(), Color::BLACK);
-    if dash.is_empty() {
+    if edge.style == "double" {
+        stroke_double(cmds, from, to, color);
+    } else if dash.is_empty() {
         cmds.push(DrawCmd::Line {
             from,
             to,
@@ -520,6 +589,31 @@ fn stroke_edge(cmds: &mut Vec<DrawCmd>, edge: Option<&BorderEdge>, from: Point, 
             color,
             width,
             dash,
+        });
+    }
+}
+
+fn stroke_double(cmds: &mut Vec<DrawCmd>, from: Point, to: Point, color: Color) {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let len = (dx * dx + dy * dy).sqrt().max(0.001);
+    // Two hairlines with a visible gap, matching Excel's double rule.
+    // 1.35 pt offset keeps the strokes from merging into one thick band
+    // at 1x capture zoom.
+    let ox = -dy / len * 1.35;
+    let oy = dx / len * 1.35;
+    for sign in [-1.0_f32, 1.0] {
+        cmds.push(DrawCmd::Line {
+            from: Point {
+                x: from.x + ox * sign,
+                y: from.y + oy * sign,
+            },
+            to: Point {
+                x: to.x + ox * sign,
+                y: to.y + oy * sign,
+            },
+            color,
+            width: 0.7,
         });
     }
 }

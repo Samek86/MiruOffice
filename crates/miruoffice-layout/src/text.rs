@@ -187,6 +187,11 @@ fn push_chunk(
     current: &mut LaidOutLine,
 ) {
     let chunk_w = measurer.measure(chunk, &run.font);
+    // Wrapped lines should not start with a space; that wastes width and
+    // pushes extra lines that then clip inside shapes.
+    if current.runs.is_empty() && chunk.chars().all(char::is_whitespace) {
+        return;
+    }
     if current.width + chunk_w <= max_width || current.runs.is_empty() && chunk_w <= max_width {
         append_run(current, chunk, run, measurer);
         return;

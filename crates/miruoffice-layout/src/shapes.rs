@@ -100,7 +100,7 @@ pub fn draw_shape(
                 is_line_preset(name) || shape.is_connector,
             );
             if let Some(text) = &shape.text {
-                draw_shape_text(cmds, text, inset_rect(rect, text), measurer);
+                draw_shape_text(cmds, text, rect, inset_rect(rect, text), measurer);
             }
         }
         ShapeGeom::Custom { paths } => {
@@ -110,7 +110,7 @@ pub fn draw_shape(
                 paint_path(cmds, shape, &segs, shape.is_connector);
             }
             if let Some(text) = &shape.text {
-                draw_shape_text(cmds, text, inset_rect(rect, text), measurer);
+                draw_shape_text(cmds, text, rect, inset_rect(rect, text), measurer);
             }
         }
         ShapeGeom::Image { image_path, .. } => {
@@ -709,7 +709,8 @@ fn inset_rect(rect: Rect, text: &ShapeText) -> Rect {
 fn draw_shape_text(
     cmds: &mut Vec<DrawCmd>,
     text: &ShapeText,
-    rect: Rect,
+    outer: Rect,
+    inner: Rect,
     measurer: &dyn TextMeasurer,
 ) {
     let wrap = text.wrap != "none";
@@ -740,17 +741,39 @@ fn draw_shape_text(
                 });
             }
         }
-        all_lines.extend(wrap_runs(&runs, rect.width, wrap, measurer));
+        all_lines.extend(wrap_runs(&runs, inner.width, wrap, measurer));
         let align = para.align.as_str();
         let _ = align;
     }
+    fit_shape_lines(&mut all_lines, inner, outer);
     let align_h = text
         .paragraphs
         .first()
         .map(|p| p.align.as_str())
         .unwrap_or("l");
     let align_v = text.anchor.as_str();
-    emit_lines(cmds, &all_lines, rect, align_h, align_v, 0.0, measurer);
+    // Clip to the outline, not the inset: a last line that sits in the
+    // bottom gutter is still inside the shape.
+    cmds.push(DrawCmd::PushClip { rect: outer });
+    emit_lines(cmds, &all_lines, inner, align_h, align_v, 0.0, measurer);
+    cmds.push(DrawCmd::PopClip);
+}
+
+/// If wrapped lines would paint past the outline, tighten line height so the
+/// block stays inside the shape.
+fn fit_shape_lines(lines: &mut [crate::text::LaidOutLine], inner: Rect, outer: Rect) {
+    if lines.is_empty() {
+        return;
+    }
+    let total: f32 = lines.iter().map(|line| line.height).sum();
+    let available = (outer.bottom() - inner.origin.y - 1.0).max(inner.height);
+    if total <= available {
+        return;
+    }
+    let scale = (available / total).clamp(0.75, 1.0);
+    for line in lines {
+        line.height = (line.height * scale).max(1.0);
+    }
 }
 
 pub fn path_bounds(segs: &[PathSeg]) -> Option<Rect> {

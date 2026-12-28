@@ -29,6 +29,8 @@ pub const MAX_ROW: u32 = 1_048_576;
 pub struct SheetGrid {
     pub max_col: u32,
     pub max_row: u32,
+    /// Default column width in points, used when text overflows past `max_col`.
+    pub default_col_width_pt: f32,
     col_left: Vec<f32>,
     col_width: Vec<f32>,
     row_top: Vec<f32>,
@@ -102,6 +104,7 @@ impl SheetGrid {
         SheetGrid {
             max_col,
             max_row,
+            default_col_width_pt: col_width_to_pt(default_chars, f64::from(mdw)),
             col_left,
             col_width,
             row_top,
@@ -119,6 +122,27 @@ impl SheetGrid {
 
     pub fn col_width(&self, col: u32) -> f32 {
         self.col_width.get(col as usize).copied().unwrap_or(0.0)
+    }
+
+    /// Width of `col`, falling back to the sheet default past the used range.
+    pub fn col_width_or_default(&self, col: u32) -> f32 {
+        if col == 0 {
+            0.0
+        } else if col <= self.max_col {
+            self.col_width(col)
+        } else {
+            self.default_col_width_pt
+        }
+    }
+
+    /// Left edge of `col`, extending past the used range with default widths.
+    pub fn col_left_or_default(&self, col: u32) -> f32 {
+        if col <= self.max_col.max(1) {
+            self.col_left(col)
+        } else {
+            let (sheet_w, _) = self.sheet_size();
+            sheet_w + (col - self.max_col - 1) as f32 * self.default_col_width_pt
+        }
     }
 
     pub fn row_top(&self, row: u32) -> f32 {

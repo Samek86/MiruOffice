@@ -423,3 +423,324 @@ fn corpus_merged_cells_widths() {
     assert!(list.pages[0].width < 20_000.0);
     assert!(list.pages[0].height < 50_000.0);
 }
+
+#[test]
+fn overflow_text_extends_past_used_range() {
+    let mut ws = blank_sheet();
+    ws.col_widths.insert(1, 4.0);
+    ws.rows.push(row_with(
+        1,
+        vec![text_cell(1, 1, "a very long label that cannot fit")],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    assert!(
+        list.pages[0].width > grid.sheet_size().0 + 1.0,
+        "overflow should widen the sheet, got {} vs {}",
+        list.pages[0].width,
+        grid.sheet_size().0
+    );
+}
+
+#[test]
+fn merged_cells_hide_internal_gridlines() {
+    let mut ws = blank_sheet();
+    ws.col_widths.insert(1, 10.0);
+    ws.col_widths.insert(2, 10.0);
+    ws.rows.push(row_with(
+        1,
+        vec![text_cell(1, 1, "Merged"), text_cell(1, 2, "")],
+    ));
+    ws.merge_cells.push(MergeCell {
+        top: 1,
+        left: 1,
+        bottom: 1,
+        right: 2,
+    });
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let mid_x = grid.col_left(2);
+    let internal = list.pages[0].commands.iter().any(|cmd| match cmd {
+        DrawCmd::Line { from, to, .. } => {
+            (from.x - mid_x).abs() < 0.01
+                && (to.x - mid_x).abs() < 0.01
+                && from.y < grid.row_height(1)
+                && to.y > 0.0
+        }
+        _ => false,
+    });
+    assert!(
+        !internal,
+        "merge should hide the vertical gridline between columns 1 and 2"
+    );
+}
+
+#[test]
+fn double_border_draws_two_strokes() {
+    let mut ws = blank_sheet();
+    ws.rows.push(row_with(1, vec![text_cell(1, 1, "x")]));
+    ws.rows[0].cells[0].style_index = Some(1);
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default()],
+        borders: vec![
+            xlsx_model::Border::default(),
+            xlsx_model::Border {
+                bottom: Some(xlsx_model::BorderEdge {
+                    style: "double".into(),
+                    color: Some("#000000".into()),
+                }),
+                ..xlsx_model::Border::default()
+            },
+        ],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                border_id: 1,
+                font_id: 0,
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+        },
+    );
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let y = grid.row_height(1);
+    let doubles = list.pages[0]
+        .commands
+        .iter()
+        .filter(|cmd| match cmd {
+            DrawCmd::Line { from, to, .. } => {
+                (from.y - y).abs() < 1.5 && (to.y - y).abs() < 1.5 && (from.x - to.x).abs() > 1.0
+            }
+            _ => false,
+        })
+        .count();
+    assert!(
+        doubles >= 2,
+        "double border should emit two lines, got {doubles}"
+    );
+    let mut ys: Vec<f32> = list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::Line { from, to, .. }
+                if (from.y - y).abs() < 2.0
+                    && (to.y - y).abs() < 2.0
+                    && (from.x - to.x).abs() > 1.0 =>
+            {
+                Some(from.y)
+            }
+            _ => None,
+        })
+        .collect();
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ys.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+    assert!(
+        ys.len() >= 2 && (ys[ys.len() - 1] - ys[0]) >= 2.0,
+        "double border strokes should have a visible gap, ys={ys:?}"
+    );
+}
+
+#[test]
+fn cf_top10_and_expression() {
+    let mut ws = blank_sheet();
+    ws.rows.push(row_with(
+        1,
+        vec![
+            text_cell(1, 1, "A0"),
+            number_cell(1, 2, 10.0),
+            number_cell(1, 3, 9.0),
+        ],
+    ));
+    ws.rows.push(row_with(
+        2,
+        vec![
+            text_cell(2, 1, "A4"),
+            number_cell(2, 2, 4.0),
+            number_cell(2, 3, 3.0),
+        ],
+    ));
+    ws.rows.push(row_with(
+        3,
+        vec![
+            text_cell(3, 1, "A9"),
+            number_cell(3, 2, 1.0),
+            number_cell(3, 3, 1.0),
+        ],
+    ));
+    ws.conditional_formats.push(xlsx_model::ConditionalFormat {
+        sqref: vec![xlsx_model::CellRange {
+            top: 1,
+            left: 3,
+            bottom: 3,
+            right: 3,
+        }],
+        rules: vec![xlsx_model::CfRule::Top10 {
+            top: true,
+            percent: false,
+            rank: 1,
+            dxf_id: Some(0),
+            priority: 1,
+            stop_if_true: false,
+        }],
+        first_match: false,
+    });
+    ws.conditional_formats.push(xlsx_model::ConditionalFormat {
+        sqref: vec![xlsx_model::CellRange {
+            top: 1,
+            left: 1,
+            bottom: 3,
+            right: 1,
+        }],
+        rules: vec![xlsx_model::CfRule::Expression {
+            formula: "$B1=4".into(),
+            dxf_id: Some(1),
+            priority: 2,
+            stop_if_true: false,
+        }],
+        first_match: false,
+    });
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default()],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![CellXf::default()],
+        num_fmts: Vec::new(),
+        dxfs: vec![
+            xlsx_model::Dxf {
+                font: Some(Font {
+                    bold: true,
+                    size: 11.0,
+                    ..Font::default()
+                }),
+                fill: None,
+                border: None,
+                num_fmt: None,
+                font_toggles: Some(xlsx_model::DxfFontToggles {
+                    bold: Some(true),
+                    italic: None,
+                    underline: None,
+                    strike: None,
+                    automatic_color: None,
+                }),
+            },
+            xlsx_model::Dxf {
+                font: Some(Font {
+                    color: Some("#12BFD8".into()),
+                    size: 11.0,
+                    ..Font::default()
+                }),
+                fill: None,
+                border: None,
+                num_fmt: None,
+                font_toggles: None,
+            },
+        ],
+    };
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+        },
+    );
+    let nine = list.pages[0].commands.iter().find_map(|c| match c {
+        DrawCmd::Text(run) if run.text == "9" => Some(run),
+        _ => None,
+    });
+    assert!(nine.is_some_and(|r| r.bold), "top1 height should be bold");
+    let a4 = list.pages[0].commands.iter().find_map(|c| match c {
+        DrawCmd::Text(run) if run.text == "A4" => Some(run),
+        _ => None,
+    });
+    let cyan = miruoffice_core::Color::rgb(0x12, 0xBF, 0xD8);
+    assert_eq!(a4.map(|r| r.color), Some(cyan));
+}
+
+#[test]
+fn wrap_drops_leading_spaces_on_continued_lines() {
+    let run = crate::text::StyledRun {
+        text: "alpha beta gamma delta".into(),
+        font: miruoffice_core::FontSpec::new("Calibri", 10.0, false, false),
+        color: miruoffice_core::Color::BLACK,
+        underline: false,
+    };
+    let lines = crate::text::wrap_runs(&[run], 40.0, true, &ApproxMeasurer);
+    assert!(
+        lines.len() >= 2,
+        "expected wrapping, got {} lines",
+        lines.len()
+    );
+    for line in &lines {
+        let text: String = line.runs.iter().map(|r| r.text.as_str()).collect();
+        assert!(
+            !text.starts_with(' '),
+            "wrapped line should not start with a space: {text:?}"
+        );
+    }
+}
+
+#[test]
+fn corpus_015_shape_text_stays_inside_outline() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../upstream-silurus/packages/xlsx/public/corpus/xlsx-015-drawing-shapes.xlsx");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read corpus");
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes).expect("workbook");
+    let name = workbook
+        .sheets
+        .first()
+        .map(|s| s.name.as_str())
+        .unwrap_or("Sheet1");
+    let sheet = xlsx_parser::parse_sheet_model_native(&bytes, 0, name).expect("sheet");
+    let list = layout_sheet(&sheet, &ApproxMeasurer);
+    let clip = list.pages[0].commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::PushClip { rect } if rect.origin.y > 80.0 => Some(*rect),
+        _ => None,
+    });
+    let clip = clip.expect("shape text clip");
+    let mut joined = String::new();
+    for cmd in &list.pages[0].commands {
+        if let DrawCmd::Text(run) = cmd
+            && run.origin.y > 90.0
+        {
+            joined.push_str(&run.text);
+            let top = run.origin.y - run.font_size;
+            let bottom = run.origin.y + run.font_size * 0.3;
+            assert!(
+                run.origin.x >= clip.origin.x - 0.5
+                    && top >= clip.origin.y - 0.5
+                    && bottom <= clip.bottom() + 0.5,
+                "shape text {:?} at ({:.1},{:.1}) outside outline {:?}",
+                run.text,
+                run.origin.x,
+                run.origin.y,
+                clip
+            );
+        }
+    }
+    assert!(
+        joined.contains("one gutter"),
+        "full shape label should be laid out, got {joined:?}"
+    );
+}

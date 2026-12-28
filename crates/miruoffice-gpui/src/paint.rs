@@ -71,7 +71,15 @@ pub fn paint_display_list(frame: PaintFrame<'_>, window: &mut Window, cx: &mut A
                 {
                     continue;
                 }
-                paint_cmd(cmd, frame.images, xform, &mut clip_stack, window, cx);
+                paint_cmd(
+                    cmd,
+                    frame.images,
+                    xform,
+                    &mut clip_stack,
+                    frame.canvas,
+                    window,
+                    cx,
+                );
             }
         },
     );
@@ -82,10 +90,27 @@ fn paint_cmd(
     images: &ImageTable,
     xform: ViewXform,
     clip_stack: &mut Vec<Rect>,
+    canvas: Bounds<Pixels>,
     window: &mut Window,
     cx: &mut App,
 ) {
     match cmd {
+        DrawCmd::PushClip { rect } => {
+            clip_stack.push(*rect);
+            return;
+        }
+        DrawCmd::PopClip => {
+            clip_stack.pop();
+            return;
+        }
+        _ => {}
+    }
+    let clip = clip_stack
+        .iter()
+        .copied()
+        .reduce(intersect_rect)
+        .map(|rect| map_rect(rect, xform));
+    let paint_inner = |window: &mut Window, cx: &mut App| match cmd {
         DrawCmd::FillRect { rect, color } => {
             let bounds = map_rect(*rect, xform);
             window.paint_quad(fill(bounds, to_hsla(*color)));
@@ -138,12 +163,34 @@ fn paint_cmd(
         } => {
             paint_polyline(segs, *color, *width, dash, false, xform, window);
         }
-        DrawCmd::PushClip { rect } => {
-            clip_stack.push(*rect);
-        }
-        DrawCmd::PopClip => {
-            clip_stack.pop();
-        }
+        DrawCmd::PushClip { .. } | DrawCmd::PopClip => {}
+    };
+    if let Some(bounds) = clip {
+        let masked = intersect_bounds(bounds, canvas);
+        window.with_content_mask(Some(ContentMask { bounds: masked }), |window| {
+            paint_inner(window, cx);
+        });
+    } else {
+        paint_inner(window, cx);
+    }
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.origin.x.max(b.origin.x);
+    let y0 = a.origin.y.max(b.origin.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn intersect_bounds(a: Bounds<Pixels>, b: Bounds<Pixels>) -> Bounds<Pixels> {
+    let x0 = a.origin.x.max(b.origin.x);
+    let y0 = a.origin.y.max(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    Bounds {
+        origin: point(x0, y0),
+        size: size((x1 - x0).max(px(0.0)), (y1 - y0).max(px(0.0))),
     }
 }
 

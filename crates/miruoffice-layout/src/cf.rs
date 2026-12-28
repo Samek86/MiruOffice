@@ -126,7 +126,7 @@ fn apply_rule(
         CfRule::Expression {
             formula, dxf_id, ..
         } => {
-            if expression_match(cell, shared, formula) {
+            if expression_match(ws, shared, formula, range, row, col) {
                 Some(dxf_paint(dxfs, *dxf_id))
             } else {
                 None
@@ -209,7 +209,21 @@ fn apply_rule(
                 ..CfPaint::default()
             })
         }
-        CfRule::Top10 { .. } | CfRule::AboveAverage { .. } | CfRule::Other { .. } => None,
+        CfRule::Top10 {
+            top,
+            percent,
+            rank,
+            dxf_id,
+            ..
+        } => {
+            let value = numeric_cell(cell, shared)?;
+            if top10_match(ws, shared, range, value, *top, *percent, *rank) {
+                Some(dxf_paint(dxfs, *dxf_id))
+            } else {
+                None
+            }
+        }
+        CfRule::AboveAverage { .. } | CfRule::Other { .. } => None,
     }
 }
 
@@ -307,7 +321,14 @@ fn cell_is_match(
     }
 }
 
-fn expression_match(cell: Option<&Cell>, shared: &[SharedString], formula: &str) -> bool {
+fn expression_match(
+    ws: &Worksheet,
+    shared: &[SharedString],
+    formula: &str,
+    range: &CellRange,
+    row: u32,
+    col: u32,
+) -> bool {
     let f = formula.trim().trim_start_matches('=');
     if let Ok(n) = f.parse::<f64>() {
         return n != 0.0;
@@ -318,12 +339,128 @@ fn expression_match(cell: Option<&Cell>, shared: &[SharedString], formula: &str)
     if f.eq_ignore_ascii_case("FALSE") {
         return false;
     }
-    // Very small subset: compare the current cell's displayed text.
     if let Some(rest) = f.strip_prefix("LEN(") {
         let _ = rest;
-        return !cell_text(cell, shared).is_empty();
+        return !cell_text(find_cell(ws, row, col), shared).is_empty();
     }
-    false
+    eval_simple_compare(ws, shared, f, range, row, col).unwrap_or(false)
+}
+
+fn top10_match(
+    ws: &Worksheet,
+    shared: &[SharedString],
+    range: &CellRange,
+    value: f64,
+    top: bool,
+    percent: bool,
+    rank: u32,
+) -> bool {
+    let mut vals = Vec::new();
+    for r in range.top..=range.bottom {
+        for c in range.left..=range.right {
+            if let Some(v) = numeric_cell(find_cell(ws, r, c), shared) {
+                vals.push(v);
+            }
+        }
+    }
+    if vals.is_empty() {
+        return false;
+    }
+    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut n = if percent {
+        ((vals.len() as f64) * f64::from(rank) / 100.0).ceil() as usize
+    } else {
+        rank as usize
+    };
+    n = n.clamp(1, vals.len());
+    if top {
+        value >= vals[vals.len() - n]
+    } else {
+        value <= vals[n - 1]
+    }
+}
+
+fn eval_simple_compare(
+    ws: &Worksheet,
+    shared: &[SharedString],
+    formula: &str,
+    range: &CellRange,
+    row: u32,
+    col: u32,
+) -> Option<bool> {
+    let ops = [">=", "<=", "<>", "=", ">", "<"];
+    let (left, op, right) = ops.iter().find_map(|op| {
+        formula
+            .split_once(op)
+            .map(|(l, r)| (l.trim(), *op, r.trim()))
+    })?;
+    let lv = eval_atom(ws, shared, left, range, row, col)?;
+    let rv = eval_atom(ws, shared, right, range, row, col)?;
+    Some(match op {
+        "=" => (lv - rv).abs() < 1e-9,
+        "<>" => (lv - rv).abs() >= 1e-9,
+        ">" => lv > rv,
+        "<" => lv < rv,
+        ">=" => lv >= rv,
+        "<=" => lv <= rv,
+        _ => false,
+    })
+}
+
+fn eval_atom(
+    ws: &Worksheet,
+    shared: &[SharedString],
+    atom: &str,
+    range: &CellRange,
+    row: u32,
+    col: u32,
+) -> Option<f64> {
+    if let Ok(n) = atom.parse::<f64>() {
+        return Some(n);
+    }
+    let (ref_col, ref_row) = parse_shifted_ref(atom, range, row, col)?;
+    numeric_cell(find_cell(ws, ref_row, ref_col), shared)
+}
+
+fn parse_shifted_ref(atom: &str, range: &CellRange, row: u32, col: u32) -> Option<(u32, u32)> {
+    let bytes = atom.as_bytes();
+    let mut i = 0;
+    let abs_col = bytes.first() == Some(&b'$');
+    if abs_col {
+        i += 1;
+    }
+    let col_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == col_start {
+        return None;
+    }
+    let mut ref_col = 0u32;
+    for b in &bytes[col_start..i] {
+        ref_col = ref_col * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1);
+    }
+    let abs_row = bytes.get(i) == Some(&b'$');
+    if abs_row {
+        i += 1;
+    }
+    let row_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == row_start || i != bytes.len() {
+        return None;
+    }
+    let mut ref_row: u32 = atom[row_start..i].parse().ok()?;
+    if !abs_col {
+        let delta = col as i32 - range.left as i32;
+        ref_col = (ref_col as i32 + delta).max(1) as u32;
+    }
+    if !abs_row {
+        let delta = row as i32 - range.top as i32;
+        ref_row = (ref_row as i32 + delta).max(1) as u32;
+    }
+    Some((ref_col, ref_row))
 }
 
 fn scale_color(stops: &[CfStop], t: f32) -> Color {

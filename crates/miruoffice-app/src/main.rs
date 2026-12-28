@@ -1,5 +1,6 @@
 //! Standalone MiruOffice viewer. Painting lives in `miruoffice-gpui`.
 
+mod capture;
 mod styles_json;
 
 use std::collections::HashMap;
@@ -296,7 +297,7 @@ impl Render for Viewer {
     }
 }
 
-struct LoadedWorkbook {
+pub(crate) struct LoadedWorkbook {
     bytes: Vec<u8>,
     styles: Styles,
     shared_strings: Vec<XlsxSharedString>,
@@ -322,6 +323,23 @@ fn parse_sheet_with_images(
 }
 
 fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
+    load_workbook_inner(path, None, true)
+}
+
+/// Load a workbook and one sheet. `sheet` is 1-based; `None` means the first
+/// sheet when `prefer_visible` is false, otherwise the first visible sheet.
+pub(crate) fn load_workbook_sheet(
+    path: &Path,
+    sheet: Option<usize>,
+) -> Result<LoadedWorkbook, String> {
+    load_workbook_inner(path, sheet, false)
+}
+
+fn load_workbook_inner(
+    path: &Path,
+    sheet: Option<usize>,
+    prefer_visible: bool,
+) -> Result<LoadedWorkbook, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
         return Err("file exceeds the size cap".into());
@@ -338,9 +356,13 @@ fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
     let mut sheets = Vec::new();
     let mut first_visible = 0;
     let mut found_visible = false;
-    for (i, sheet) in workbook.sheets.iter().enumerate() {
-        sheets.push((i as u32, sheet.name.clone(), sheet.tab_color.clone()));
-        if !found_visible && sheet.visibility == SheetVisibility::Visible {
+    for (i, sheet_info) in workbook.sheets.iter().enumerate() {
+        sheets.push((
+            i as u32,
+            sheet_info.name.clone(),
+            sheet_info.tab_color.clone(),
+        ));
+        if !found_visible && sheet_info.visibility == SheetVisibility::Visible {
             first_visible = i;
             found_visible = true;
         }
@@ -348,8 +370,22 @@ fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
     if sheets.is_empty() {
         return Err("workbook has no sheets".into());
     }
+    let active = if let Some(n) = sheet {
+        let index = n.saturating_sub(1);
+        if index >= sheets.len() {
+            return Err(format!(
+                "sheet {n} is out of range ({} sheets)",
+                sheets.len()
+            ));
+        }
+        index
+    } else if prefer_visible {
+        first_visible
+    } else {
+        0
+    };
     let (sheet_index, name, _) = sheets
-        .get(first_visible)
+        .get(active)
         .cloned()
         .ok_or_else(|| "sheet missing".to_string())?;
     let (worksheet, images) = parse_sheet_with_images(&bytes, sheet_index, &name)?;
@@ -358,14 +394,30 @@ fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
         styles,
         shared_strings,
         sheets,
-        first_visible,
+        first_visible: active,
         worksheet,
         images,
     })
 }
 
 fn main() {
-    let path = std::env::args().nth(1).map(PathBuf::from);
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    match capture::parse_args(&raw) {
+        Ok(Some(args)) => {
+            if let Err(err) = capture::run_capture(args) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            eprintln!("{err}");
+            capture::print_help();
+            std::process::exit(2);
+        }
+    }
+    let path = raw.first().map(PathBuf::from);
     application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         cx.open_window(

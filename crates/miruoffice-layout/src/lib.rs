@@ -23,7 +23,8 @@ pub use shapes::{APPROXIMATED_PRESETS, IMPLEMENTED_PRESETS, path_bounds, preset_
 pub use text::cell_display_text;
 
 use cells::{
-    StyleLookup, draw_borders, draw_comments_and_links, draw_fills, draw_gridlines, draw_text,
+    StyleLookup, draw_borders, draw_comments_and_links, draw_fills, draw_gridlines,
+    draw_gridlines_extent, draw_text,
 };
 use cf::evaluate_cf;
 use color::{CHART_FILL, CHART_STROKE, parse_color};
@@ -80,6 +81,32 @@ pub fn layout_sheet_with(
 
     let (mut width, mut height) = grid.sheet_size();
     expand_for_drawings(ws, &grid, &mut width, &mut height);
+    expand_for_overflow_text(&cmds, m, &mut width);
+    width = width.min(grid.sheet_size().0 + grid.default_col_width_pt * 24.0);
+    if width > grid.sheet_size().0 + 0.5 {
+        if let Some(DrawCmd::FillRect { rect, .. }) = cmds.first_mut() {
+            rect.width = width;
+            rect.height = height;
+        }
+        let extra_cols = extra_columns_for_width(&grid, width);
+        if extra_cols > grid.max_col {
+            // Gridlines for the original used range are already in `cmds`.
+            // Add only the overflow columns so labels can spill past the last
+            // authored cell the way Excel does.
+            let mut extra = Vec::new();
+            draw_gridlines_extent(&mut extra, ws, &grid, extra_cols, grid.max_row);
+            // Keep only lines that sit past the original sheet width.
+            let origin_w = grid.sheet_size().0;
+            extra.retain(|cmd| match cmd {
+                DrawCmd::Line { from, to, .. } => from.x > origin_w - 0.1 || to.x > origin_w - 0.1,
+                _ => false,
+            });
+            cmds.extend(extra);
+        }
+    } else if let Some(DrawCmd::FillRect { rect, .. }) = cmds.first_mut() {
+        rect.width = width;
+        rect.height = height;
+    }
 
     let page = Page {
         width,
@@ -220,6 +247,26 @@ fn draw_charts(
             }));
         }
     }
+}
+
+fn expand_for_overflow_text(cmds: &[DrawCmd], measurer: &dyn TextMeasurer, width: &mut f32) {
+    for cmd in cmds {
+        if let DrawCmd::Text(run) = cmd {
+            let spec = FontSpec::new(&run.font_family, run.font_size, run.bold, run.italic);
+            let text_w = measurer.measure(&run.text, &spec);
+            *width = width.max(run.origin.x + text_w + 2.0);
+        }
+    }
+}
+
+fn extra_columns_for_width(grid: &SheetGrid, width: f32) -> u32 {
+    let mut col = grid.max_col;
+    let mut right = grid.sheet_size().0;
+    while right < width && col < geometry::MAX_COL {
+        col += 1;
+        right += grid.col_width_or_default(col);
+    }
+    col
 }
 
 fn expand_for_drawings(ws: &Worksheet, grid: &SheetGrid, width: &mut f32, height: &mut f32) {

@@ -64,6 +64,10 @@ impl SheetView {
         self.zoom
     }
 
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = zoom.clamp(0.1, 8.0);
+    }
+
     pub fn scroll(&self) -> (f32, f32) {
         (self.scroll_x, self.scroll_y)
     }
