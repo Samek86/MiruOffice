@@ -5,6 +5,7 @@
 
 mod cells;
 mod cf;
+mod chart;
 mod color;
 mod docx;
 mod geometry;
@@ -17,7 +18,7 @@ mod text;
 pub use docx::layout_document;
 pub use pptx::layout_presentation;
 
-use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, FontSpec, Page, Point, Rect};
+use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, FontSpec, Page, Rect};
 use xlsx_model::{SharedString, Styles, Worksheet};
 
 pub use geometry::{AnchorBox, SheetGrid};
@@ -32,7 +33,6 @@ use cells::{
     draw_gridlines_extent, draw_text,
 };
 use cf::evaluate_cf;
-use color::{CHART_FILL, CHART_STROKE, parse_color};
 use geometry::SheetGrid as Grid;
 use shapes::draw_shape;
 
@@ -222,35 +222,7 @@ fn draw_charts(
             to_row: chart.to_row,
             to_row_off: chart.to_row_off,
         });
-        cmds.push(DrawCmd::FillRect {
-            rect,
-            color: CHART_FILL,
-        });
-        cmds.push(DrawCmd::StrokeRect {
-            rect,
-            color: CHART_STROKE,
-            width: 0.75,
-        });
-        if let Some(title) = chart.chart.title.as_deref()
-            && !title.is_empty()
-        {
-            let font = FontSpec::new("Calibri", 12.0, true, false);
-            let _ = measurer.measure(title, &font);
-            cmds.push(DrawCmd::Text(miruoffice_core::TextRun {
-                text: title.to_string(),
-                origin: Point {
-                    x: rect.origin.x + 6.0,
-                    y: rect.origin.y + 16.0,
-                },
-                font_family: font.family,
-                font_size: font.size,
-                bold: true,
-                italic: false,
-                color: parse_color(chart.chart.title_font_color.as_deref(), Color::BLACK),
-                underline: false,
-                rotation_deg: 0.0,
-            }));
-        }
+        crate::chart::paint_chart(cmds, &chart.chart, rect, measurer);
     }
 }
 

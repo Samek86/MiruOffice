@@ -348,3 +348,42 @@ fn continuous_section_break_stays_on_the_same_page() {
         "continuous start of the next section must not page-break"
     );
 }
+
+#[test]
+fn two_column_flow_and_column_break() {
+    let long = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform victor whiskey xray yankee zulu ".repeat(8);
+    let mut doc = doc_with(vec![
+        BodyElement::Paragraph(Box::new(para("left note"))),
+        BodyElement::ColumnBreak { leading_line: None },
+        BodyElement::Paragraph(Box::new(para(&long))),
+    ]);
+    doc.section.columns = Some(docx_model::ColumnsSpec {
+        count: 2,
+        space_pt: 18.0,
+        equal_width: true,
+        sep: true,
+        cols: Vec::new(),
+    });
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    let left = texts
+        .iter()
+        .find(|t| t.0.contains("left"))
+        .map(|t| t.1)
+        .expect("left note");
+    let right = texts
+        .iter()
+        .filter(|t| t.0.contains("alpha") || t.0.contains("zulu"))
+        .map(|t| t.1)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        right > left + 80.0,
+        "column break should move text into the second column: left={left} right={right}"
+    );
+    let seps = list.pages[0]
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::Line { .. }))
+        .count();
+    assert!(seps >= 1, "separator line should be drawn, got {seps}");
+}

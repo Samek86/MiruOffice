@@ -13,10 +13,10 @@ mod tests;
 use std::collections::HashMap;
 
 use docx_model::{
-    BodyElement, CellElement, Document, DocxNote, HeaderFooter, HeadersFooters, PageNumType,
-    SectionGeom, SectionProps,
+    BodyElement, CellElement, ColumnsSpec, Document, DocxNote, HeaderFooter, HeadersFooters,
+    PageNumType, SectionGeom, SectionProps,
 };
-use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, Page, Rect};
+use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, Page, Point, Rect};
 
 use crate::measure::TextMeasurer;
 use line::{ParaLayoutCtx, layout_paragraph, paint_anchors, paint_paragraph, paragraph_height};
@@ -87,6 +87,16 @@ struct SectionState {
     title_page: bool,
     even_odd: bool,
     page_num: Option<PageNumType>,
+    columns: Option<ColumnsSpec>,
+}
+
+#[derive(Clone)]
+struct ColPiece {
+    col: usize,
+    y: f32,
+    height: f32,
+    cmd_start: usize,
+    cmd_end: usize,
 }
 
 struct PageBuf {
@@ -109,6 +119,10 @@ struct Engine<'a> {
     endnote_map: HashMap<String, usize>,
     default_tab: f32,
     page_count_hint: u32,
+    column: usize,
+    col_top: f32,
+    section_pieces: Vec<ColPiece>,
+    had_column_break: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -138,6 +152,7 @@ impl<'a> Engine<'a> {
                 title_page: doc.section.title_page,
                 even_odd: doc.section.even_and_odd_headers,
                 page_num: doc.section.page_num_type.clone(),
+                columns: doc.section.columns.clone(),
             },
             page_number: 0,
             display_number: 1,
@@ -147,6 +162,10 @@ impl<'a> Engine<'a> {
             endnote_map,
             default_tab,
             page_count_hint: 1,
+            column: 0,
+            col_top: 0.0,
+            section_pieces: Vec::new(),
+            had_column_break: false,
         }
     }
 
@@ -167,8 +186,11 @@ impl<'a> Engine<'a> {
                 title_page: self.doc.section.title_page,
                 even_odd: self.doc.section.even_and_odd_headers,
                 page_num: self.doc.section.page_num_type.clone(),
+                columns: self.doc.section.columns.clone(),
             };
             self.page_count_hint = counted;
+            self.column = 0;
+            self.section_pieces.clear();
             self.layout_body();
         }
         self.layout_endnotes();
@@ -195,8 +217,8 @@ impl<'a> Engine<'a> {
                         } else {
                             need += 12.0;
                         }
-                        if need > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
-                            self.start_page();
+                        if need > self.remaining() && self.column_started() {
+                            self.next_column_or_page();
                         }
                     }
                     self.flow_paragraph(p);
@@ -214,7 +236,8 @@ impl<'a> Engine<'a> {
                     i += 1;
                 }
                 BodyElement::ColumnBreak { .. } => {
-                    // v1 columns are approximated as a single column.
+                    self.had_column_break = true;
+                    self.next_column_or_page();
                     i += 1;
                 }
                 BodyElement::SectionBreak {
@@ -237,9 +260,19 @@ impl<'a> Engine<'a> {
                     // `kind` is the ENDING section's start type. The following
                     // section's start type lives on the next marker, or on
                     // Document.section for the final section.
+                    self.finish_section_columns();
                     let start_kind = upcoming_section_start(&body, i, self.doc);
                     match start_kind.as_str() {
-                        "continuous" | "nextColumn" => {}
+                        "continuous" => {
+                            self.column = 0;
+                            self.col_top = self.y;
+                            self.section_pieces.clear();
+                        }
+                        "nextColumn" => {
+                            self.next_column_or_page();
+                            self.col_top = self.y;
+                            self.section_pieces.clear();
+                        }
                         "oddPage" => {
                             self.start_page();
                             self.pad_parity("odd");
@@ -269,6 +302,7 @@ impl<'a> Engine<'a> {
                 }
             }
         }
+        self.finish_section_columns();
         self.flush_footnotes();
     }
 
@@ -295,9 +329,13 @@ impl<'a> Engine<'a> {
                         self.display_number = start;
                     }
                 }
+                if let BodyElement::SectionBreak { columns, .. } = item {
+                    self.section.columns = columns.clone();
+                }
                 return;
             }
         }
+        self.section.columns = self.doc.section.columns.clone();
     }
 
     fn apply_upcoming_section(&mut self, body: &[BodyElement], current: usize) {
@@ -320,6 +358,9 @@ impl<'a> Engine<'a> {
                 if let Some(pn) = page_num_type {
                     self.section.page_num = Some(pn.clone());
                 }
+                if let BodyElement::SectionBreak { columns, .. } = item {
+                    self.section.columns = columns.clone();
+                }
                 return;
             }
         }
@@ -329,6 +370,7 @@ impl<'a> Engine<'a> {
         self.section.even_odd = self.doc.section.even_and_odd_headers;
         self.section.page_num = self.doc.section.page_num_type.clone();
         self.section.geom = PageGeom::from_section(&self.doc.section);
+        self.section.columns = self.doc.section.columns.clone();
     }
 
     fn start_page(&mut self) {
@@ -358,6 +400,9 @@ impl<'a> Engine<'a> {
         });
         self.paint_header_footer();
         self.y = self.section.geom.margin_top;
+        self.column = 0;
+        self.col_top = self.y;
+        self.section_pieces.clear();
     }
 
     fn pad_parity(&mut self, parity: &str) {
@@ -369,11 +414,61 @@ impl<'a> Engine<'a> {
     }
 
     fn content_left(&self) -> f32 {
-        self.section.geom.margin_left
+        self.column_geom(self.column).0
     }
 
     fn content_width(&self) -> f32 {
-        self.section.geom.content_width()
+        self.column_geom(self.column).1
+    }
+
+    fn column_count(&self) -> usize {
+        self.section
+            .columns
+            .as_ref()
+            .map(|c| c.count.max(c.cols.len()).max(1))
+            .unwrap_or(1)
+    }
+
+    fn column_geom(&self, index: usize) -> (f32, f32, f32) {
+        let left = self.section.geom.margin_left;
+        let width = self.section.geom.content_width();
+        let Some(spec) = self.section.columns.as_ref() else {
+            return (left, width, 0.0);
+        };
+        let n = spec.count.max(spec.cols.len()).max(1);
+        if n <= 1 {
+            return (left, width, 0.0);
+        }
+        if spec.equal_width || spec.cols.is_empty() {
+            let gap = spec.space_pt as f32;
+            let col_w = ((width - gap * (n as f32 - 1.0)) / n as f32).max(12.0);
+            let i = index.min(n - 1);
+            (left + i as f32 * (col_w + gap), col_w, gap)
+        } else {
+            let mut x = left;
+            for (i, col) in spec.cols.iter().enumerate() {
+                let w = (col.width_pt as f32).max(12.0);
+                let gap = col.space_pt as f32;
+                if i == index.min(spec.cols.len() - 1) {
+                    return (x, w, gap);
+                }
+                x += w + gap;
+            }
+            (left, width, spec.space_pt as f32)
+        }
+    }
+
+    fn column_started(&self) -> bool {
+        self.y > self.col_top + 1.0 || self.column > 0
+    }
+
+    fn next_column_or_page(&mut self) {
+        if self.column + 1 < self.column_count() {
+            self.column += 1;
+            self.y = self.col_top;
+        } else {
+            self.start_page();
+        }
     }
 
     fn remaining(&self) -> f32 {
@@ -396,15 +491,15 @@ impl<'a> Engine<'a> {
         let laid = self.layout_para(p);
         if laid.keep_next {
             let need = paragraph_height(&laid);
-            if need > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
-                self.start_page();
+            if need > self.remaining() && self.column_started() {
+                self.next_column_or_page();
             }
         }
         let mut line_i = 0;
         let lines = laid.lines.clone();
         if laid.space_before > 0.0 {
-            if laid.space_before > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
-                self.start_page();
+            if laid.space_before > self.remaining() && self.column_started() {
+                self.next_column_or_page();
             }
             self.y += laid.space_before;
         }
@@ -420,13 +515,13 @@ impl<'a> Engine<'a> {
                     need = line_h + lines[line_i + 1].height;
                 }
             }
-            if need > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
+            if need > self.remaining() && self.column_started() {
                 if laid.keep_lines && line_i > 0 {
-                    self.start_page();
+                    self.next_column_or_page();
                     line_i = 0;
                     continue;
                 }
-                self.start_page();
+                self.next_column_or_page();
             }
             let mut slice = laid.clone();
             slice.space_before = 0.0;
@@ -435,9 +530,19 @@ impl<'a> Engine<'a> {
             slice.content_left = self.content_left();
             slice.content_width = self.content_width();
             let y = self.y;
+            let col = self.column;
             if let Some(page) = self.pages.last_mut() {
+                let start = page.commands.len();
                 paint_paragraph(&slice, y, &mut page.commands);
                 paint_anchors(&laid.anchors, y, &mut page.commands);
+                let end = page.commands.len();
+                self.section_pieces.push(ColPiece {
+                    col,
+                    y,
+                    height: line_h,
+                    cmd_start: start,
+                    cmd_end: end,
+                });
             }
             self.collect_notes_from_para(p);
             self.y += line_h;
@@ -524,8 +629,8 @@ impl<'a> Engine<'a> {
         let mut i = 0;
         while i < laid.rows.len() {
             let row = &laid.rows[i];
-            if row.height > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
-                self.start_page();
+            if row.height > self.remaining() && self.column_started() {
+                self.next_column_or_page();
                 if !header_rows.is_empty() && i > 0 && !row.is_header {
                     for &h in &header_rows {
                         self.paint_table_row(laid, h);
@@ -541,8 +646,18 @@ impl<'a> Engine<'a> {
     fn paint_table_row(&mut self, laid: &LaidTable, index: usize) {
         let row = &laid.rows[index];
         let y = self.y;
+        let col = self.column;
         if let Some(page) = self.pages.last_mut() {
+            let start = page.commands.len();
             paint_row(laid, index, y, &mut page.commands);
+            let end = page.commands.len();
+            self.section_pieces.push(ColPiece {
+                col,
+                y,
+                height: row.height,
+                cmd_start: start,
+                cmd_end: end,
+            });
         }
         self.y += row.height;
     }
@@ -681,6 +796,80 @@ impl<'a> Engine<'a> {
         self.footnote_ids.clear();
     }
 
+    fn finish_section_columns(&mut self) {
+        self.balance_columns();
+        self.paint_column_separators();
+        self.section_pieces.clear();
+        self.had_column_break = false;
+    }
+
+    fn balance_columns(&mut self) {
+        let n = self.column_count();
+        if n <= 1 || self.section_pieces.is_empty() || self.had_column_break {
+            return;
+        }
+        let pieces = self.section_pieces.clone();
+        let total: f32 = pieces.iter().map(|p| p.height).sum();
+        let target = (total / n as f32).max(pieces.iter().map(|p| p.height).fold(0.0, f32::max));
+        let geoms: Vec<(f32, f32, f32)> = (0..n).map(|i| self.column_geom(i)).collect();
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        let mut col = 0usize;
+        let mut y = self.col_top;
+        let mut max_y = self.col_top;
+        for piece in &pieces {
+            if col + 1 < n && y > self.col_top && y + piece.height > self.col_top + target + 0.5 {
+                col += 1;
+                y = self.col_top;
+            }
+            let old_left = geoms[piece.col.min(n - 1)].0;
+            let new_left = geoms[col].0;
+            let dx = new_left - old_left;
+            let dy = y - piece.y;
+            if dx.abs() > 0.01 || dy.abs() > 0.01 {
+                let end = piece.cmd_end.min(page.commands.len());
+                let start = piece.cmd_start.min(end);
+                for cmd in &mut page.commands[start..end] {
+                    shift_cmd(cmd, dx, dy);
+                }
+            }
+            y += piece.height;
+            max_y = max_y.max(y);
+        }
+        self.column = col;
+        self.y = max_y;
+    }
+
+    fn paint_column_separators(&mut self) {
+        let Some(spec) = self.section.columns.as_ref() else {
+            return;
+        };
+        if !spec.sep || self.column_count() < 2 {
+            return;
+        }
+        let n = self.column_count();
+        let bottom = self.y.max(self.col_top + 8.0);
+        let top = self.col_top;
+        let xs: Vec<f32> = (0..n - 1)
+            .map(|i| {
+                let (left, width, gap) = self.column_geom(i);
+                left + width + gap * 0.5
+            })
+            .collect();
+        let Some(page) = self.pages.last_mut() else {
+            return;
+        };
+        for x in xs {
+            page.commands.push(DrawCmd::Line {
+                from: Point { x, y: top },
+                to: Point { x, y: bottom },
+                color: Color::BLACK,
+                width: 0.6,
+            });
+        }
+    }
+
     fn layout_endnotes(&mut self) {
         if self.doc.endnotes.is_empty() {
             return;
@@ -723,6 +912,10 @@ impl<'a> Engine<'a> {
             pages,
         }
     }
+}
+
+fn shift_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
+    crate::chart::offset_cmds(std::slice::from_mut(cmd), dx, dy);
 }
 
 fn upcoming_section_start(body: &[BodyElement], current: usize, doc: &Document) -> String {

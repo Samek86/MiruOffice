@@ -43,5 +43,3 @@ pub fn lerp_color(a: Color, b: Color, t: f32) -> Color {
 pub const GRIDLINE: Color = Color::rgb(0xD0, 0xD0, 0xD0);
 pub const HYPERLINK: Color = Color::rgb(0x05, 0x63, 0xC1);
 pub const COMMENT: Color = Color::rgb(0xC0, 0x00, 0x00);
-pub const CHART_FILL: Color = Color::rgb(0xF5, 0xF5, 0xF5);
-pub const CHART_STROKE: Color = Color::rgb(0x80, 0x80, 0x80);

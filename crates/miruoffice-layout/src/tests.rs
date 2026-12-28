@@ -744,3 +744,38 @@ fn corpus_015_shape_text_stays_inside_outline() {
         "full shape label should be laid out, got {joined:?}"
     );
 }
+
+#[test]
+fn corpus_column_chart_paints_bars() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../upstream-silurus/packages/xlsx/public/corpus/xlsx-009-chart.xlsx");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read corpus");
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes).expect("workbook");
+    let name = workbook
+        .sheets
+        .first()
+        .map(|s| s.name.as_str())
+        .unwrap_or("Sheet1");
+    let sheet = xlsx_parser::parse_sheet_model_native(&bytes, 0, name).expect("sheet");
+    assert!(!sheet.charts.is_empty(), "xlsx-009 should carry a chart");
+    let list = layout_sheet(&sheet, &ApproxMeasurer);
+    let fills: Vec<_> = list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::FillRect { rect, color } => Some((rect.width, rect.height, *color)),
+            _ => None,
+        })
+        .collect();
+    let bars = fills
+        .iter()
+        .filter(|(w, h, _)| *w > 2.0 && *w < 80.0 && *h > 4.0)
+        .count();
+    assert!(
+        bars >= 7,
+        "chart layout should paint seven series bars, got {bars} from {fills:?}"
+    );
+}

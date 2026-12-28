@@ -96,6 +96,11 @@ enum Inline {
         text: String,
         text_style: RunStyle,
     },
+    Chart {
+        width: f32,
+        height: f32,
+        cmds: Vec<DrawCmd>,
+    },
 }
 
 #[derive(Clone)]
@@ -124,6 +129,11 @@ pub(crate) enum PieceKind {
         stroke_width: f32,
         text: String,
         text_style: RunStyle,
+    },
+    Chart {
+        width: f32,
+        height: f32,
+        cmds: Vec<DrawCmd>,
     },
     Leader {
         text: String,
@@ -165,6 +175,7 @@ pub(crate) struct AnchorDraw {
     pub stroke_width: f32,
     pub text: String,
     pub text_style: Option<RunStyle>,
+    pub chart_cmds: Option<Vec<DrawCmd>>,
 }
 
 pub(crate) struct ParaLayoutCtx<'a> {
@@ -324,6 +335,22 @@ fn flatten_runs(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) -> Vec<Inline> {
                     height: img.height_pt as f32,
                 });
             }
+            DocRun::Chart(chart) if !chart.anchor => {
+                let width = chart.width_pt as f32;
+                let height = chart.height_pt as f32;
+                let mut cmds = Vec::new();
+                crate::chart::paint_chart(
+                    &mut cmds,
+                    chart.chart.as_ref(),
+                    miruoffice_core::Rect::new(0.0, 0.0, width, height),
+                    ctx.measurer,
+                );
+                out.push(Inline::Chart {
+                    width,
+                    height,
+                    cmds,
+                });
+            }
             DocRun::Shape(shape) if shape.inline => {
                 let text = shape
                     .text_blocks
@@ -389,6 +416,36 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     stroke_width: 0.0,
                     text: String::new(),
                     text_style: None,
+                    chart_cmds: None,
+                });
+            }
+            DocRun::Chart(chart) if chart.anchor => {
+                let x = if chart.anchor_x_from_margin {
+                    ctx.content_left + chart.anchor_x_pt as f32
+                } else {
+                    chart.anchor_x_pt as f32
+                };
+                let width = chart.width_pt as f32;
+                let height = chart.height_pt as f32;
+                let mut cmds = Vec::new();
+                crate::chart::paint_chart(
+                    &mut cmds,
+                    chart.chart.as_ref(),
+                    miruoffice_core::Rect::new(0.0, 0.0, width, height),
+                    ctx.measurer,
+                );
+                out.push(AnchorDraw {
+                    x,
+                    y: chart.anchor_y_pt as f32,
+                    width,
+                    height,
+                    image: None,
+                    fill: None,
+                    stroke: None,
+                    stroke_width: 0.0,
+                    text: String::new(),
+                    text_style: None,
+                    chart_cmds: Some(cmds),
                 });
             }
             DocRun::Shape(shape) if !shape.inline => {
@@ -417,6 +474,7 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     stroke_width: shape.stroke_width as f32,
                     text,
                     text_style: Some(default_style(p)),
+                    chart_cmds: None,
                 });
             }
             _ => {}
@@ -519,6 +577,27 @@ fn break_lines(
                             stroke_width: *stroke_width,
                             text: text.clone(),
                             text_style: text_style.clone(),
+                        },
+                    });
+                    x += width;
+                    max_img = max_img.max(*height);
+                    i += 1;
+                }
+                Token::Chart {
+                    width,
+                    height,
+                    cmds,
+                } => {
+                    if x > 0.0 && x + width > line_width {
+                        break;
+                    }
+                    pieces.push(LaidPiece {
+                        x,
+                        width: *width,
+                        kind: PieceKind::Chart {
+                            width: *width,
+                            height: *height,
+                            cmds: cmds.clone(),
                         },
                     });
                     x += width;
@@ -724,6 +803,11 @@ enum Token {
         text: String,
         text_style: RunStyle,
     },
+    Chart {
+        width: f32,
+        height: f32,
+        cmds: Vec<DrawCmd>,
+    },
 }
 
 fn tokenize(inlines: &[Inline], measurer: &dyn TextMeasurer) -> Vec<Token> {
@@ -759,6 +843,15 @@ fn tokenize(inlines: &[Inline], measurer: &dyn TextMeasurer) -> Vec<Token> {
                 stroke_width: *stroke_width,
                 text: text.clone(),
                 text_style: text_style.clone(),
+            }),
+            Inline::Chart {
+                width,
+                height,
+                cmds,
+            } => tokens.push(Token::Chart {
+                width: *width,
+                height: *height,
+                cmds: cmds.clone(),
             }),
             Inline::Text { text, style } => {
                 for word in split_words(text) {
@@ -873,7 +966,9 @@ fn measure_tab_follow(tokens: &[Token], start: usize, measurer: &dyn TextMeasure
                 }
                 width += *w;
             }
-            Token::Image { width: w, .. } | Token::Shape { width: w, .. } => {
+            Token::Image { width: w, .. }
+            | Token::Shape { width: w, .. }
+            | Token::Chart { width: w, .. } => {
                 width += *w;
                 if decimal.is_none() {
                     before_decimal += *w;
@@ -965,6 +1060,20 @@ pub(crate) fn paint_paragraph(para: &LaidParagraph, origin_y: f32, cmds: &mut Ve
                         );
                     }
                 }
+                PieceKind::Chart {
+                    width,
+                    height,
+                    cmds: chart_cmds,
+                } => {
+                    let mut painted = chart_cmds.clone();
+                    let top = y + line.height - height;
+                    crate::chart::offset_cmds(&mut painted, x, top);
+                    cmds.push(DrawCmd::PushClip {
+                        rect: Rect::new(x, top, *width, *height),
+                    });
+                    cmds.extend(painted);
+                    cmds.push(DrawCmd::PopClip);
+                }
             }
         }
         y += line.height;
@@ -1022,7 +1131,11 @@ pub(crate) fn paint_anchors(anchors: &[AnchorDraw], para_top: f32, cmds: &mut Ve
     for a in anchors {
         let y = if a.y.abs() < 0.01 { para_top } else { a.y };
         let rect = Rect::new(a.x, y, a.width, a.height);
-        if let Some(path) = &a.image {
+        if let Some(chart_cmds) = &a.chart_cmds {
+            let mut painted = chart_cmds.clone();
+            crate::chart::offset_cmds(&mut painted, a.x, y);
+            cmds.extend(painted);
+        } else if let Some(path) = &a.image {
             cmds.push(DrawCmd::ImagePath {
                 rect,
                 path: path.clone(),
