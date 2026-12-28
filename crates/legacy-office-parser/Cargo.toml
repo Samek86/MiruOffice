@@ -1,0 +1,49 @@
+[package]
+name = "legacy-office-parser"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Passive Office 97-2003 readers projecting into the OOXML renderer models"
+repository = "https://github.com/yukiyokotani/office-open-xml-viewer"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["direct-doc", "direct-xls", "direct-ppt"]
+fuzzing = []
+direct-ppt = ["dep:serde_json", "dep:pptx-parser"]
+direct-xls = ["dep:serde", "dep:serde_json"]
+direct-doc = ["dep:docx-model", "dep:serde", "dep:serde_json"]
+inspection = ["direct-ppt", "direct-xls"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["miniz_oxide"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+quick-xml = "0.41"
+roxmltree = "0.20"
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+pptx-model = { path = "../pptx-model" }
+# Direct PPT parses alternative shape XML with the ordinary PPTX shape parser,
+# without its WASM entry points.
+pptx-parser = { path = "../pptx-parser", default-features = false, optional = true }
+ooxml-common = { path = "../ooxml-common" }
+xlsx-model = { path = "../xlsx-model" }
+docx-model = { path = "../docx-model", optional = true, features = ["owned-source-cursor"] }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+ooxml-common = { path = "../ooxml-common", features = ["gfm-check"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+xlsx-parser = { path = "../xlsx-parser" }
+docx-parser = { path = "../docx-parser" }
+
+# `-Oz` optimizes the wasm binary for size (over the default `-O`), shrinking
+# the artifact browsers download. wasm-pack runs this pass after wasm-bindgen.
+[package.metadata.wasm-pack.profile.release]
+# The inlining limit keeps functions small to compile: see packages/xlsx/parser/Cargo.toml.
+wasm-opt = ["-Oz", "--one-caller-inline-max-function-size=20"]
+
+[package.metadata.wasm-pack.profile.release.wasm-bindgen]
+omit-default-module-path = true

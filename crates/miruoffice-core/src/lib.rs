@@ -72,8 +72,8 @@ impl Format {
             "xlsb" => Format::Xlsb,
             "pptx" => Format::Pptx,
             "pptm" | "ppsx" | "ppsm" | "potx" | "potm" => Format::Pptm,
-            "doc" => Format::Doc,
-            "xls" => Format::Xls,
+            "doc" | "dot" => Format::Doc,
+            "xls" | "xlt" => Format::Xls,
             "ppt" | "pps" | "pot" => Format::Ppt,
             _ => return None,
         };
@@ -285,6 +285,9 @@ mod tests {
     fn extensions_map_to_formats() {
         assert_eq!(Format::from_extension("docx"), Some(Format::Docx));
         assert_eq!(Format::from_extension("XLS"), Some(Format::Xls));
+        assert_eq!(Format::from_extension("dot"), Some(Format::Doc));
+        assert_eq!(Format::from_extension("xlt"), Some(Format::Xls));
+        assert_eq!(Format::from_extension("pot"), Some(Format::Ppt));
         assert_eq!(Format::from_extension("ppsx"), Some(Format::Pptm));
         assert_eq!(Format::from_extension("pdf"), None);
     }

@@ -3062,6 +3062,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
+name = "legacy-office-parser"
+version = "0.1.0"
+dependencies = [
+ "docx-model",
+ "docx-parser",
+ "flate2",
+ "ooxml-common",
+ "pptx-model",
+ "pptx-parser",
+ "quick-xml",
+ "roxmltree 0.20.0",
+ "serde",
+ "serde_json",
+ "xlsx-model",
+ "xlsx-parser",
+ "zip",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3288,6 +3307,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "legacy-office-parser",
  "miruoffice-core",
  "miruoffice-gpui",
  "miruoffice-layout",

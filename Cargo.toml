@@ -12,6 +12,7 @@ members = [
     "crates/docx-parser",
     "crates/pptx-model",
     "crates/pptx-parser",
+    "crates/legacy-office-parser",
 ]
 
 [workspace.package]

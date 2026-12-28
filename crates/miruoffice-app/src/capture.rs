@@ -39,7 +39,7 @@ pub fn print_help() {
 MiruOffice viewer
 
 Usage:
-  miruoffice [file.docx|file.xlsx|file.pptx]
+  miruoffice [file.docx|file.doc|file.xlsx|file.xls|file.pptx|file.ppt]
   miruoffice --capture <out.png> [--sheet N] [--page N] [--zoom F] <file>
   miruoffice --help
 
@@ -184,11 +184,11 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
         .to_ascii_lowercase();
     let is_docx = matches!(
         Format::from_extension(&ext),
-        Some(Format::Docx | Format::Docm)
+        Some(Format::Docx | Format::Docm | Format::Doc)
     );
     let is_pptx = matches!(
         Format::from_extension(&ext),
-        Some(Format::Pptx | Format::Pptm)
+        Some(Format::Pptx | Format::Pptm | Format::Ppt)
     );
 
     let platform = gpui_platform::current_platform(true);

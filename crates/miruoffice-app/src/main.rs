@@ -59,7 +59,7 @@ impl Viewer {
     fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut viewer = Self {
             path: path.clone(),
-            status: "ファイルが指定されていません。docx / docm / xlsx / xlsm / pptx / pptm を開いてください。"
+            status: "ファイルが指定されていません。docx / docm / doc / xlsx / xlsm / xls / pptx / pptm / ppt を開いてください。"
                 .into(),
             error: None,
             loading: false,
@@ -123,6 +123,15 @@ impl Viewer {
                 | Format::Pptx
                 | Format::Pptm,
             ) => {}
+            Some(Format::Doc | Format::Xls | Format::Ppt) => {
+                #[cfg(not(feature = "legacy"))]
+                {
+                    self.error = Some("この形式はまだ表示できません。".into());
+                    self.status = self.error.clone().unwrap();
+                    cx.notify();
+                    return;
+                }
+            }
             Some(_) => {
                 self.error = Some("この形式はまだ表示できません。".into());
                 self.status = self.error.clone().unwrap();
@@ -460,14 +469,45 @@ fn parse_sheet_with_images(
     sheet_index: u32,
     name: &str,
 ) -> Result<(Worksheet, HashMap<String, Vec<u8>>), String> {
-    let worksheet = xlsx_parser::parse_sheet_model_native(bytes, sheet_index, name)?;
+    let worksheet = if miruoffice_core::sniff_container(bytes) == miruoffice_core::Container::Ole {
+        parse_legacy_sheet(bytes, sheet_index, name)?
+    } else {
+        xlsx_parser::parse_sheet_model_native(bytes, sheet_index, name)?
+    };
     let mut images = HashMap::new();
     for image in &worksheet.images {
-        if let Ok(data) = xlsx_parser::extract_image(bytes, &image.image_path, None, None) {
+        if let Ok(data) = extract_sheet_image(bytes, &image.image_path) {
             images.insert(image.image_path.clone(), data);
         }
     }
     Ok((worksheet, images))
+}
+
+fn parse_legacy_sheet(bytes: &[u8], sheet_index: u32, name: &str) -> Result<Worksheet, String> {
+    #[cfg(feature = "legacy")]
+    {
+        legacy_office_parser::parse_xls_sheet_native(bytes, sheet_index, name)
+    }
+    #[cfg(not(feature = "legacy"))]
+    {
+        let _ = (bytes, sheet_index, name);
+        Err("legacy Excel files are not enabled in this build".into())
+    }
+}
+
+fn extract_sheet_image(bytes: &[u8], path: &str) -> Result<Vec<u8>, String> {
+    if miruoffice_core::sniff_container(bytes) == miruoffice_core::Container::Ole {
+        #[cfg(feature = "legacy")]
+        {
+            return legacy_office_parser::extract_xls_image_native(bytes, path);
+        }
+        #[cfg(not(feature = "legacy"))]
+        {
+            let _ = path;
+            return Err("legacy Excel files are not enabled in this build".into());
+        }
+    }
+    xlsx_parser::extract_image(bytes, path, None, None)
 }
 
 enum LoadedFile {
@@ -493,13 +533,16 @@ fn load_any(path: &Path) -> Result<LoadedFile, String> {
         .unwrap_or("")
         .to_ascii_lowercase();
     match Format::from_extension(&ext) {
-        Some(Format::Docx | Format::Docm) => {
+        Some(Format::Docx | Format::Docm | Format::Doc) => {
             load_document(path).map(|doc| LoadedFile::Document(Box::new(doc)))
         }
-        Some(Format::Pptx | Format::Pptm) => {
+        Some(Format::Pptx | Format::Pptm | Format::Ppt) => {
             load_deck(path).map(|deck| LoadedFile::Deck(Box::new(deck)))
         }
-        _ => load_workbook(path).map(|wb| LoadedFile::Workbook(Box::new(wb))),
+        Some(Format::Xlsx | Format::Xlsm | Format::Xlsb | Format::Xls) => {
+            load_workbook(path).map(|wb| LoadedFile::Workbook(Box::new(wb)))
+        }
+        None => Err("unsupported file format".into()),
     }
 }
 
@@ -508,7 +551,17 @@ pub(crate) fn load_document(path: &Path) -> Result<LoadedDocument, String> {
     if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
         return Err("file exceeds the size cap".into());
     }
-    let document = docx_parser::parse_docx_model_native(&bytes)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let legacy = matches!(Format::from_extension(&ext), Some(Format::Doc));
+    let document = if legacy {
+        parse_legacy_doc(&bytes)?
+    } else {
+        docx_parser::parse_docx_model_native(&bytes)?
+    };
     let measurer = miruoffice_layout::ApproxMeasurer;
     let list = layout_document(&document, &measurer);
     let mut images = HashMap::new();
@@ -516,7 +569,7 @@ pub(crate) fn load_document(path: &Path) -> Result<LoadedDocument, String> {
         for cmd in &page.commands {
             if let DrawCmd::ImagePath { path, .. } = cmd
                 && !images.contains_key(path)
-                && let Ok(data) = docx_parser::extract_image(&bytes, path, None, None)
+                && let Ok(data) = extract_document_image(&bytes, path, legacy)
             {
                 images.insert(path.clone(), data);
             }
@@ -525,12 +578,49 @@ pub(crate) fn load_document(path: &Path) -> Result<LoadedDocument, String> {
     Ok(LoadedDocument { document, images })
 }
 
+fn parse_legacy_doc(bytes: &[u8]) -> Result<docx_model::Document, String> {
+    #[cfg(feature = "legacy")]
+    {
+        legacy_office_parser::parse_doc_model_native(bytes)
+    }
+    #[cfg(not(feature = "legacy"))]
+    {
+        let _ = bytes;
+        Err("legacy Word files are not enabled in this build".into())
+    }
+}
+
+fn extract_document_image(bytes: &[u8], path: &str, legacy: bool) -> Result<Vec<u8>, String> {
+    if legacy {
+        #[cfg(feature = "legacy")]
+        {
+            return legacy_office_parser::extract_doc_image_native(bytes, path);
+        }
+        #[cfg(not(feature = "legacy"))]
+        {
+            let _ = (bytes, path);
+            return Err("legacy Word files are not enabled in this build".into());
+        }
+    }
+    docx_parser::extract_image(bytes, path, None, None)
+}
+
 pub(crate) fn load_deck(path: &Path) -> Result<LoadedDeck, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
         return Err("file exceeds the size cap".into());
     }
-    let presentation = pptx_parser::parse_pptx_model_native(&bytes)?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let legacy = matches!(Format::from_extension(&ext), Some(Format::Ppt));
+    let presentation = if legacy {
+        parse_legacy_ppt(&bytes)?
+    } else {
+        pptx_parser::parse_pptx_model_native(&bytes)?
+    };
     let measurer = miruoffice_layout::ApproxMeasurer;
     let list = layout_presentation(&presentation, &measurer);
     let mut images = HashMap::new();
@@ -538,7 +628,7 @@ pub(crate) fn load_deck(path: &Path) -> Result<LoadedDeck, String> {
         for cmd in &page.commands {
             if let DrawCmd::ImagePath { path, .. } = cmd
                 && !images.contains_key(path)
-                && let Ok(data) = pptx_parser::extract_image(&bytes, path, None, None)
+                && let Ok(data) = extract_deck_image(&bytes, path, legacy)
             {
                 images.insert(path.clone(), data);
             }
@@ -548,6 +638,33 @@ pub(crate) fn load_deck(path: &Path) -> Result<LoadedDeck, String> {
         presentation,
         images,
     })
+}
+
+fn parse_legacy_ppt(bytes: &[u8]) -> Result<pptx_model::Presentation, String> {
+    #[cfg(feature = "legacy")]
+    {
+        legacy_office_parser::parse_ppt_model_native(bytes)
+    }
+    #[cfg(not(feature = "legacy"))]
+    {
+        let _ = bytes;
+        Err("legacy PowerPoint files are not enabled in this build".into())
+    }
+}
+
+fn extract_deck_image(bytes: &[u8], path: &str, legacy: bool) -> Result<Vec<u8>, String> {
+    if legacy {
+        #[cfg(feature = "legacy")]
+        {
+            return legacy_office_parser::extract_ppt_image_native(bytes, path);
+        }
+        #[cfg(not(feature = "legacy"))]
+        {
+            let _ = (bytes, path);
+            return Err("legacy PowerPoint files are not enabled in this build".into());
+        }
+    }
+    pptx_parser::extract_image(bytes, path, None, None)
 }
 
 fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
@@ -572,15 +689,27 @@ fn load_workbook_inner(
     if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
         return Err("file exceeds the size cap".into());
     }
-    let json = xlsx_parser::parse_xlsx(&bytes, None, None)?;
-    let value: serde_json::Value = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-    let workbook = xlsx_parser::parse_workbook_model_native(&bytes)?;
-    let styles = styles_from_json(value.get("styles").unwrap_or(&serde_json::Value::Null));
-    let shared_strings = shared_strings_from_json(
-        value
-            .get("sharedStrings")
-            .unwrap_or(&serde_json::Value::Null),
-    );
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (workbook, styles, shared_strings) =
+        if matches!(Format::from_extension(&ext), Some(Format::Xls)) {
+            parse_legacy_workbook(&bytes)?
+        } else {
+            let json = xlsx_parser::parse_xlsx(&bytes, None, None)?;
+            let value: serde_json::Value =
+                serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+            let workbook = xlsx_parser::parse_workbook_model_native(&bytes)?;
+            let styles = styles_from_json(value.get("styles").unwrap_or(&serde_json::Value::Null));
+            let shared_strings = shared_strings_from_json(
+                value
+                    .get("sharedStrings")
+                    .unwrap_or(&serde_json::Value::Null),
+            );
+            (workbook, styles, shared_strings)
+        };
     let mut sheets = Vec::new();
     let mut first_visible = 0;
     let mut found_visible = false;
@@ -626,6 +755,21 @@ fn load_workbook_inner(
         worksheet,
         images,
     })
+}
+
+fn parse_legacy_workbook(
+    bytes: &[u8],
+) -> Result<(xlsx_model::Workbook, Styles, Vec<XlsxSharedString>), String> {
+    #[cfg(feature = "legacy")]
+    {
+        let parsed = legacy_office_parser::parse_xls_workbook_native(bytes)?;
+        Ok((parsed.workbook, parsed.styles, parsed.shared_strings))
+    }
+    #[cfg(not(feature = "legacy"))]
+    {
+        let _ = bytes;
+        Err("legacy Excel files are not enabled in this build".into())
+    }
 }
 
 fn main() {

@@ -17,10 +17,13 @@ here with what was used and its license.
     - `docx-parser` (`packages/docx/parser` → `crates/docx-parser`)
     - `pptx-model` (`packages/pptx/model` → `crates/pptx-model`)
     - `pptx-parser` (`packages/pptx/parser` → `crates/pptx-parser`)
-  - Modification: wasm bindings removed (`wasm-bindgen`, `console_error_panic_hook`,
-    `#[wasm_bindgen]` attributes, and panic-hook setup). Native parse functions
-    and parsing logic are retained; former wasm entry points that carry unique
-    logic remain as plain public functions with `String` errors.
+    - `legacy-office-parser` (`packages/legacy-office/parser` → `crates/legacy-office-parser`)
+  - Modification: wasm bindings removed (`wasm-bindgen`, `js-sys`,
+    `console_error_panic_hook`, `#[wasm_bindgen]` attributes, and panic-hook
+    setup). Native parse functions and parsing logic are retained; former wasm
+    entry points that carry unique logic remain as plain public functions with
+    `String` errors. The legacy parser's WASM constructors were replaced with
+    native wrappers around the same internal DOC/XLS/PPT projection sessions.
   - MIT License text:
 
 ```
