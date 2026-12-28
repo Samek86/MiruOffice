@@ -38,6 +38,7 @@ pub(crate) struct RunStyle {
     pub highlight: Option<Color>,
     vert: Vert,
     small_caps: bool,
+    pub east_asian_vert: bool,
 }
 
 impl RunStyle {
@@ -176,6 +177,22 @@ pub(crate) struct AnchorDraw {
     pub text: String,
     pub text_style: Option<RunStyle>,
     pub chart_cmds: Option<Vec<DrawCmd>>,
+    pub y_from_para: bool,
+    pub y_from_margin: bool,
+    pub wrap_mode: Option<String>,
+    pub dist_left: f32,
+    pub dist_right: f32,
+    pub dist_top: f32,
+    pub dist_bottom: f32,
+}
+
+/// Axis-aligned wrap exclusion in page coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WrapBox {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
 }
 
 pub(crate) struct ParaLayoutCtx<'a> {
@@ -186,6 +203,10 @@ pub(crate) struct ParaLayoutCtx<'a> {
     pub page_number: u32,
     pub page_count: u32,
     pub footnote_seq: &'a mut dyn FnMut(&str, &str) -> String,
+    pub wrap_boxes: &'a [WrapBox],
+    pub line_origin_y: f32,
+    pub margin_top: f32,
+    pub margin_left: f32,
 }
 
 pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) -> LaidParagraph {
@@ -223,15 +244,7 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
             leader: "none".into(),
         });
     }
-    let lines = break_lines(
-        &inlines,
-        usable,
-        first_extra,
-        &tab_para,
-        ctx.measurer,
-        ctx.default_tab,
-        indent_left,
-    );
+    let lines = break_lines(&inlines, usable, first_extra, &tab_para, ctx, indent_left);
     let align = if p.alignment.is_empty() {
         "left"
     } else {
@@ -239,18 +252,27 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
     };
     let mut laid = Vec::new();
     let line_count = lines.len();
+    let mut line_y = ctx.line_origin_y;
     for (i, mut line) in lines.into_iter().enumerate() {
         let first = i == 0;
         let last = i + 1 == line_count;
         // Positive first-line indent shifts the first line right; a hanging
         // indent (negative) shifts it left of the continuation indent.
         let shift = if first { first_extra } else { 0.0 };
-        let line_left = indent_left + shift;
-        let line_width = (usable - shift).max(8.0);
+        let (wrap_left, wrap_right) = wrap_insets(
+            ctx.wrap_boxes,
+            line_y,
+            line_y + line.height,
+            ctx.content_left,
+            ctx.content_width,
+        );
+        let line_left = indent_left + shift + wrap_left;
+        let line_width = (usable - shift - wrap_left - wrap_right).max(8.0);
         apply_align(&mut line, align, line_width, last);
         for piece in &mut line.pieces {
             piece.x += line_left;
         }
+        line_y += line.height;
         laid.push(line);
     }
     if laid.is_empty() {
@@ -278,6 +300,41 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
         content_width: ctx.content_width,
         anchors,
     }
+}
+
+pub(crate) enum InlineVert {
+    Text {
+        text: String,
+        style: RunStyle,
+        tate_chu_yoko: bool,
+    },
+    Break,
+}
+
+pub(crate) fn flatten_runs_for_vertical(
+    p: &DocParagraph,
+    ctx: &mut ParaLayoutCtx<'_>,
+) -> Vec<InlineVert> {
+    let mut out = Vec::new();
+    for inline in flatten_runs(p, ctx) {
+        match inline {
+            Inline::Text { text, style } => {
+                let tcy = style.east_asian_vert;
+                out.push(InlineVert::Text {
+                    text,
+                    style,
+                    tate_chu_yoko: tcy,
+                });
+            }
+            Inline::LineBreak => out.push(InlineVert::Break),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub(crate) fn style_font(style: &RunStyle, text: &str) -> FontSpec {
+    style.font_for(text)
 }
 
 fn flatten_runs(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) -> Vec<Inline> {
@@ -401,10 +458,15 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
         match run {
             DocRun::Image(img) if img.anchor => {
                 let x = if img.anchor_x_from_margin {
-                    ctx.content_left + img.anchor_x_pt as f32
+                    ctx.margin_left + img.anchor_x_pt as f32
                 } else {
                     img.anchor_x_pt as f32
                 };
+                let y_from_margin = img
+                    .anchor_y_relative_from
+                    .as_deref()
+                    .is_some_and(|s| s == "margin" || s == "topMargin")
+                    || (!img.anchor_y_from_para && ctx.margin_top > 0.0 && img.anchor_y_pt > 0.0);
                 out.push(AnchorDraw {
                     x,
                     y: img.anchor_y_pt as f32,
@@ -417,6 +479,13 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text: String::new(),
                     text_style: None,
                     chart_cmds: None,
+                    y_from_para: img.anchor_y_from_para,
+                    y_from_margin,
+                    wrap_mode: img.wrap_mode.clone(),
+                    dist_left: img.dist_left as f32,
+                    dist_right: img.dist_right as f32,
+                    dist_top: img.dist_top as f32,
+                    dist_bottom: img.dist_bottom as f32,
                 });
             }
             DocRun::Chart(chart) if chart.anchor => {
@@ -446,6 +515,16 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text: String::new(),
                     text_style: None,
                     chart_cmds: Some(cmds),
+                    y_from_para: chart.anchor_y_from_para,
+                    y_from_margin: chart
+                        .anchor_y_relative_from
+                        .as_deref()
+                        .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    wrap_mode: chart.wrap_mode.clone(),
+                    dist_left: chart.dist_left as f32,
+                    dist_right: chart.dist_right as f32,
+                    dist_top: chart.dist_top as f32,
+                    dist_bottom: chart.dist_bottom as f32,
                 });
             }
             DocRun::Shape(shape) if !shape.inline => {
@@ -475,6 +554,16 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text,
                     text_style: Some(default_style(p)),
                     chart_cmds: None,
+                    y_from_para: shape.anchor_y_from_para,
+                    y_from_margin: shape
+                        .anchor_y_relative_from
+                        .as_deref()
+                        .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    wrap_mode: shape.wrap_mode.clone(),
+                    dist_left: shape.dist_left as f32,
+                    dist_right: shape.dist_right as f32,
+                    dist_top: shape.dist_top as f32,
+                    dist_bottom: shape.dist_bottom as f32,
                 });
             }
             _ => {}
@@ -487,17 +576,26 @@ fn break_lines(
     usable: f32,
     first_extra: f32,
     p: &DocParagraph,
-    measurer: &dyn TextMeasurer,
-    default_tab: f32,
+    ctx: &ParaLayoutCtx<'_>,
     indent_left: f32,
 ) -> Vec<LaidLine> {
+    let measurer = ctx.measurer;
     let tokens = tokenize(inlines, measurer);
     let mut lines = Vec::new();
     let mut i = 0;
     let mut first = true;
+    let mut y = ctx.line_origin_y;
     while i < tokens.len() {
         let extra = if first { first_extra } else { 0.0 };
-        let line_width = (usable - extra).max(8.0);
+        let (wrap_left, wrap_right) = wrap_insets(
+            ctx.wrap_boxes,
+            y,
+            y + DEFAULT_SIZE * 1.4,
+            ctx.content_left,
+            ctx.content_width,
+        );
+        let line_usable = (usable - wrap_left - wrap_right).max(8.0);
+        let line_width = (line_usable - extra).max(8.0);
         let mut pieces: Vec<LaidPiece> = Vec::new();
         let mut x = 0.0;
         let mut max_size: f32 = DEFAULT_SIZE;
@@ -511,7 +609,7 @@ fn break_lines(
                 }
                 Token::Tab { style } => {
                     let origin = indent_left + extra;
-                    let stop = next_tab_stop(origin + x, &p.tab_stops, default_tab);
+                    let stop = next_tab_stop(origin + x, &p.tab_stops, ctx.default_tab);
                     let (follow_w, decimal_w) = measure_tab_follow(&tokens, i + 1, measurer);
                     let target_abs = match stop.alignment.as_str() {
                         "right" => stop.pos - follow_w,
@@ -693,9 +791,73 @@ fn break_lines(
         let natural = (max_size * 1.15).max(max_img + 2.0);
         let height = line_height(p, natural);
         laid_push_line(&mut lines, pieces, x, height, max_size * 0.8);
+        y += height;
         first = false;
     }
     lines
+}
+
+fn wrap_insets(
+    wraps: &[WrapBox],
+    line_top: f32,
+    line_bottom: f32,
+    content_left: f32,
+    content_width: f32,
+) -> (f32, f32) {
+    let content_right = content_left + content_width;
+    let mut left = 0.0_f32;
+    let mut right = 0.0_f32;
+    for w in wraps {
+        if line_bottom <= w.top || line_top >= w.bottom {
+            continue;
+        }
+        let mid = (content_left + content_right) * 0.5;
+        if w.left >= mid {
+            right = right.max((content_right - w.left).max(0.0));
+        } else if w.right <= mid {
+            left = left.max((w.right - content_left).max(0.0));
+        } else {
+            // Float covers the middle: keep the larger remaining side.
+            let left_space = (w.left - content_left).max(0.0);
+            let right_space = (content_right - w.right).max(0.0);
+            if left_space >= right_space {
+                right = right.max(content_width - left_space);
+            } else {
+                left = left.max(content_width - right_space);
+            }
+        }
+    }
+    (left, right)
+}
+
+pub(crate) fn wrap_box_from_anchor(
+    a: &AnchorDraw,
+    para_top: f32,
+    margin_top: f32,
+) -> Option<WrapBox> {
+    let mode = a.wrap_mode.as_deref().unwrap_or("none");
+    if !matches!(mode, "square" | "tight" | "through" | "topAndBottom") {
+        return None;
+    }
+    let y = resolve_anchor_y(a, para_top, margin_top);
+    Some(WrapBox {
+        left: a.x - a.dist_left,
+        top: y - a.dist_top,
+        right: a.x + a.width + a.dist_right,
+        bottom: y + a.height + a.dist_bottom,
+    })
+}
+
+pub(crate) fn resolve_anchor_y(a: &AnchorDraw, para_top: f32, margin_top: f32) -> f32 {
+    if a.y_from_para {
+        para_top + a.y
+    } else if a.y_from_margin {
+        margin_top + a.y
+    } else if a.y.abs() < 0.01 {
+        para_top
+    } else {
+        a.y
+    }
 }
 
 fn first_or_empty_ok(pieces: &[LaidPiece]) -> bool {
@@ -1127,9 +1289,14 @@ fn paint_text_piece(
     }
 }
 
-pub(crate) fn paint_anchors(anchors: &[AnchorDraw], para_top: f32, cmds: &mut Vec<DrawCmd>) {
+pub(crate) fn paint_anchors(
+    anchors: &[AnchorDraw],
+    para_top: f32,
+    margin_top: f32,
+    cmds: &mut Vec<DrawCmd>,
+) {
     for a in anchors {
-        let y = if a.y.abs() < 0.01 { para_top } else { a.y };
+        let y = resolve_anchor_y(a, para_top, margin_top);
         let rect = Rect::new(a.x, y, a.width, a.height);
         if let Some(chart_cmds) = &a.chart_cmds {
             let mut painted = chart_cmds.clone();
@@ -1208,6 +1375,7 @@ fn style_from_text(t: &TextRun) -> RunStyle {
             _ => Vert::Baseline,
         },
         small_caps: t.small_caps,
+        east_asian_vert: t.east_asian_vert == Some(true),
     }
 }
 
@@ -1248,6 +1416,7 @@ fn style_from_field(f: &FieldRun) -> RunStyle {
             _ => Vert::Baseline,
         },
         small_caps: f.small_caps,
+        east_asian_vert: false,
     }
 }
 
@@ -1267,6 +1436,7 @@ fn default_style(p: &DocParagraph) -> RunStyle {
         highlight: None,
         vert: Vert::Baseline,
         small_caps: false,
+        east_asian_vert: false,
     }
 }
 

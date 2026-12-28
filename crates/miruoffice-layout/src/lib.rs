@@ -14,6 +14,7 @@ mod numfmt;
 mod pptx;
 mod shapes;
 mod text;
+mod vertical;
 
 pub use docx::layout_document;
 pub use pptx::layout_presentation;

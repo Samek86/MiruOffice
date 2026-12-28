@@ -6,8 +6,8 @@ use crate::color::{GRIDLINE, parse_color, parse_color_str};
 use crate::geometry::SheetGrid;
 use crate::measure::TextMeasurer;
 use crate::text::{
-    cell_display_text_formatted, emit_lines, rotation_degrees, runs_from_cell, shrink_to_fit,
-    wrap_runs,
+    cell_display_text_formatted, emit_lines, emit_stacked, rotation_degrees, runs_from_cell,
+    shrink_to_fit, wrap_runs,
 };
 
 const PAD: f32 = 2.0;
@@ -311,7 +311,11 @@ pub fn draw_text(
             shrink_to_fit(&mut runs, box_rect.width, measurer);
         }
 
+        let stacked = xf.and_then(|x| x.text_rotation) == Some(255);
+        let rotated = rotation.abs() > 0.05;
         let overflow = !wrap
+            && !stacked
+            && !rotated
             && (align_h == "left" || align_h == "general" && !is_number(cell))
             && span.1 == span.3;
         if overflow {
@@ -325,8 +329,12 @@ pub fn draw_text(
             cmds.push(DrawCmd::PushClip { rect });
         }
 
-        let lines = wrap_runs(&runs, box_rect.width, wrap, measurer);
-        emit_lines(cmds, &lines, box_rect, align_h, align_v, rotation, measurer);
+        if stacked {
+            emit_stacked(cmds, &runs, box_rect, align_h, align_v, measurer);
+        } else {
+            let lines = wrap_runs(&runs, box_rect.width, wrap && !rotated, measurer);
+            emit_lines(cmds, &lines, box_rect, align_h, align_v, rotation, measurer);
+        }
 
         if !overflow {
             cmds.push(DrawCmd::PopClip);

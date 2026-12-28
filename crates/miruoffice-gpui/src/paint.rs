@@ -214,9 +214,6 @@ fn paint_text(run: &TextRun, xform: ViewXform, window: &mut Window, cx: &mut App
     if run.text.is_empty() {
         return;
     }
-    // GPUI's public shaped-line paint has no transform, so rotated runs stay
-    // upright. Callers that need rotation should note this API gap.
-    let _ = run.rotation_deg;
     let text = run.text.replace('\n', " ");
     let font_size = (run.font_size * xform.zoom).max(1.0);
     let color = to_hsla(run.color);
@@ -233,15 +230,98 @@ fn paint_text(run: &TextRun, xform: ViewXform, window: &mut Window, cx: &mut App
         .shape_line(text.into(), px(font_size), &[gpui_run], None);
     let x = xform.origin.x + px((run.origin.x - xform.scroll_x) * xform.zoom);
     let baseline = xform.origin.y + px((run.origin.y - xform.scroll_y) * xform.zoom);
-    let top = baseline - shaped.ascent;
-    let _ = shaped.paint(
-        point(x, top),
-        px(font_size * 1.2),
-        gpui::TextAlign::Left,
-        None,
+    if run.rotation_deg.abs() < 0.05 {
+        let top = baseline - shaped.ascent;
+        let _ = shaped.paint(
+            point(x, top),
+            px(font_size * 1.2),
+            gpui::TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+        return;
+    }
+    // gpui-pre 0.3.14 cannot rotate glyphs: `ShapedLine::paint` has no
+    // transform, `Window::paint_glyph` hardcodes `TransformationMatrix::unit()`,
+    // and `paint_quad` / `paint_path` / `with_content_mask` are axis-aligned.
+    // Fallback: place each shaped glyph upright along the rotated baseline.
+    // Quarter-turns use one-em spacing so upright glyphs stay readable.
+    paint_text_rotated(
+        &shaped,
+        point(x, baseline),
+        run.rotation_deg,
+        px(font_size),
+        color,
+        run.underline,
         window,
-        cx,
     );
+}
+
+fn paint_text_rotated(
+    shaped: &gpui::ShapedLine,
+    origin: GpuiPoint<Pixels>,
+    rotation_deg: f32,
+    font_size: Pixels,
+    color: gpui::Hsla,
+    underline: bool,
+    window: &mut Window,
+) {
+    let rad = rotation_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let rotate = |dx: f32, dy: f32| (dx * cos - dy * sin, dx * sin + dy * cos);
+    // Upright glyphs overlap on a ±90° baseline whose advances are the
+    // horizontal widths. Space those quarter-turns by one em so the fallback
+    // stays readable.
+    let quarter = {
+        let a = rotation_deg.rem_euclid(180.0);
+        (a - 90.0).abs() < 20.0
+    };
+    let em = font_size.as_f32();
+    let mut prev_shaped = 0.0_f32;
+    let mut paint_along = 0.0_f32;
+    let mut first = true;
+    for shaped_run in shaped.runs.iter() {
+        for glyph in &shaped_run.glyphs {
+            let shaped_x = glyph.position.x.as_f32();
+            if first {
+                first = false;
+            } else {
+                let delta = (shaped_x - prev_shaped).max(0.0);
+                paint_along += if quarter { delta.max(em) } else { delta };
+            }
+            prev_shaped = shaped_x;
+            let (rx, ry) = rotate(paint_along, glyph.position.y.as_f32());
+            let glyph_origin = point(origin.x + px(rx), origin.y + px(ry));
+            if glyph.is_emoji {
+                let _ = window.paint_emoji(glyph_origin, shaped_run.font_id, glyph.id, font_size);
+            } else {
+                let _ = window.paint_glyph(
+                    glyph_origin,
+                    shaped_run.font_id,
+                    glyph.id,
+                    font_size,
+                    color,
+                );
+            }
+        }
+    }
+    let underline_len = if quarter {
+        paint_along + em
+    } else {
+        shaped.width().as_f32()
+    };
+    if underline && underline_len > 0.0 {
+        let uy = (shaped.descent.as_f32() * 0.35).max(1.0);
+        let (x0, y0) = rotate(0.0, uy);
+        let (x1, y1) = rotate(underline_len, uy);
+        let mut builder = PathBuilder::stroke(px((font_size.as_f32() * 0.06).max(0.6)));
+        builder.move_to(point(origin.x + px(x0), origin.y + px(y0)));
+        builder.line_to(point(origin.x + px(x1), origin.y + px(y1)));
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    }
 }
 
 fn paint_image(
@@ -333,12 +413,23 @@ fn command_bounds(cmd: &DrawCmd) -> Option<Rect> {
         } => Some(line_bounds(*from, *to, *width)),
         DrawCmd::Text(run) => {
             let w = run.font_size * run.text.chars().count() as f32 * 0.6;
-            Some(Rect::new(
-                run.origin.x,
-                run.origin.y - run.font_size,
-                w.max(run.font_size),
-                run.font_size * 1.4,
-            ))
+            let h = run.font_size * 1.4;
+            if run.rotation_deg.abs() < 0.05 {
+                Some(Rect::new(
+                    run.origin.x,
+                    run.origin.y - run.font_size,
+                    w.max(run.font_size),
+                    h,
+                ))
+            } else {
+                let extent = w.max(h);
+                Some(Rect::new(
+                    run.origin.x - extent,
+                    run.origin.y - extent,
+                    extent * 2.0,
+                    extent * 2.0,
+                ))
+            }
         }
         DrawCmd::FillPath { segs, .. } => path_bounds(segs, 1.0),
         DrawCmd::StrokePath { segs, width, .. } => path_bounds(segs, *width),

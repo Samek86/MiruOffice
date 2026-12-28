@@ -779,3 +779,139 @@ fn corpus_column_chart_paints_bars() {
         "chart layout should paint seven series bars, got {bars} from {fills:?}"
     );
 }
+
+#[test]
+fn stacked_rotation_255_places_one_glyph_per_line() {
+    let mut ws = blank_sheet();
+    ws.col_widths.insert(1, 12.0);
+    ws.row_heights.insert(1, 72.0);
+    ws.rows.push(row_with(1, vec![text_cell(1, 1, "stack")]));
+    ws.rows[0].cells[0].style_index = Some(1);
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default(), xlsx_model::Fill::default()],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                font_id: 0,
+                text_rotation: Some(255),
+                align_h: Some("center".into()),
+                align_v: Some("center".into()),
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+        },
+    );
+    let glyphs: Vec<_> = list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(t) if t.text.chars().count() == 1 => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        glyphs.len(),
+        5,
+        "stacked text should emit one run per glyph, got {glyphs:?}"
+    );
+    let ys: Vec<f32> = glyphs.iter().map(|t| t.origin.y).collect();
+    assert!(
+        ys.windows(2).all(|w| w[1] > w[0] + 4.0),
+        "stacked glyphs should sit on successive lines: {ys:?}"
+    );
+    let xs: Vec<f32> = glyphs.iter().map(|t| t.origin.x).collect();
+    let xmin = xs.iter().copied().fold(f32::MAX, f32::min);
+    let xmax = xs.iter().copied().fold(f32::MIN, f32::max);
+    assert!(
+        xmax - xmin < 8.0,
+        "stacked glyphs should share a centered column: {xs:?}"
+    );
+}
+
+#[test]
+fn rotated_text_pivots_around_cell_center() {
+    let mut ws = blank_sheet();
+    ws.col_widths.insert(1, 18.0);
+    ws.row_heights.insert(1, 72.0);
+    ws.rows.push(row_with(1, vec![text_cell(1, 1, "up 90")]));
+    ws.rows[0].cells[0].style_index = Some(1);
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default(), xlsx_model::Fill::default()],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                font_id: 0,
+                text_rotation: Some(90),
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+        },
+    );
+    let run = list.pages[0]
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            DrawCmd::Text(t) if t.text.contains("up") => Some(t),
+            _ => None,
+        })
+        .expect("rotated run");
+    assert!(
+        (run.rotation_deg + 90.0).abs() < 0.1,
+        "Excel 90 should paint as -90°, got {}",
+        run.rotation_deg
+    );
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let cell = grid.cell_rect(1, 1);
+    let cx = cell.origin.x + cell.width * 0.5;
+    let cy = cell.origin.y + cell.height * 0.5;
+    let width = ApproxMeasurer.measure(
+        &run.text,
+        &miruoffice_core::FontSpec::new(
+            run.font_family.clone(),
+            run.font_size,
+            run.bold,
+            run.italic,
+        ),
+    );
+    // After -90° around the centre, the left origin sits below the centre.
+    assert!(
+        (run.origin.x - cx).abs() < 2.0,
+        "90° origin x should stay on the cell centre: origin={:?} cx={cx}",
+        run.origin
+    );
+    assert!(
+        run.origin.y > cy + width * 0.3,
+        "90° origin should sit toward the bottom of the cell: origin={:?} cy={cy} width={width}",
+        run.origin
+    );
+}

@@ -239,3 +239,61 @@ fn seg_bounds(segs: &[PathSeg]) -> Option<(f32, f32, f32, f32)> {
     }
     min_x.is_finite().then_some((min_x, min_y, max_x, max_y))
 }
+
+#[test]
+fn ea_vert_columns_run_right_to_left() {
+    let path = corpus("pptx-005-japanese-text.pptx");
+    if !path.exists() {
+        return;
+    }
+    let pres = parse("pptx-005-japanese-text.pptx");
+    let list = layout_presentation(&pres, &ApproxMeasurer);
+    let texts: Vec<_> = list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    let vert: Vec<_> = texts
+        .iter()
+        .filter(|t| t.text.contains('縦') || t.text.contains('書') || t.origin.x > 700.0)
+        .collect();
+    assert!(
+        !vert.is_empty(),
+        "pptx-005 should paint the eaVert text box"
+    );
+    let rotated = texts.iter().any(|t| t.rotation_deg.abs() > 1.0);
+    let punct = texts
+        .iter()
+        .any(|t| t.text.contains('︑') || t.text.contains('︒'));
+    assert!(
+        rotated || punct,
+        "eaVert polish should rotate Latin or substitute vertical punctuation"
+    );
+    let first = texts
+        .iter()
+        .find(|t| t.text.contains('縦'))
+        .expect("first eaVert paragraph");
+    let second = texts
+        .iter()
+        .find(|t| t.text.contains('句') && t.origin.x > 600.0)
+        .expect("second eaVert paragraph");
+    assert!(
+        second.origin.x < first.origin.x - 4.0,
+        "eaVert paragraphs should occupy successive RTL columns: first_x={} second_x={}",
+        first.origin.x,
+        second.origin.x
+    );
+    let end = texts
+        .iter()
+        .find(|t| t.text.contains('む') && t.origin.x > 600.0)
+        .expect("end of first eaVert paragraph");
+    assert!(
+        (end.origin.x - first.origin.x).abs() < 8.0,
+        "pptx-005 first eaVert paragraph should fit in one column: start_x={} end_x={}",
+        first.origin.x,
+        end.origin.x
+    );
+}

@@ -41,8 +41,16 @@
 //!
 //! # API gaps
 //!
-//! - **Rotation:** `ShapedLine::paint` always uses an identity transform, so
-//!   `TextRun::rotation_deg` is ignored and text is drawn upright.
+//! - **Rotation:** `ShapedLine::paint` has no transform argument
+//!   (`text_system/line.rs` lines 107–115). `Window::paint_glyph` writes
+//!   `TransformationMatrix::unit()` onto every sprite (`window.rs` lines
+//!   5351–5363). `paint_quad` / `paint_path` take no matrix (`window.rs`
+//!   5112, 5224). `with_content_mask` only intersects axis-aligned bounds
+//!   (`window.rs` 4591–4604). `paint_svg` is the only paint path that
+//!   accepts a `TransformationMatrix`, and it draws SVG, not shaped text.
+//!   Rotated runs therefore place each shaped glyph upright along the
+//!   rotated baseline (`paint_glyph` per glyph). Quarter-turns space those
+//!   upright glyphs by one em so they do not overlap.
 //! - **Image decode:** GPUI's own decoders are crate-private; this crate
 //!   decodes bytes with the `image` crate (PNG, JPEG, GIF). Other formats
 //!   fall back to a placeholder.

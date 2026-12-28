@@ -28,6 +28,7 @@ use crate::color::{parse_color, parse_color_str};
 use crate::geometry::emu_to_pt;
 use crate::measure::TextMeasurer;
 use crate::shapes::{is_known_preset, preset_path, transform_path};
+use crate::vertical::{cluster_advance, cluster_run, paint_cluster};
 
 const DEFAULT_SLIDE_W: f32 = 960.0;
 const DEFAULT_SLIDE_H: f32 = 540.0;
@@ -1691,8 +1692,8 @@ fn stacked_rtl(vert: &str) -> bool {
 }
 
 /// Stacked East-Asian vertical text: glyphs run top-to-bottom, columns
-/// right-to-left for `eaVert`. GPUI shaped-line paint cannot rotate Latin
-/// runs, so Latin and digits stay upright inside each cell.
+/// right-to-left for `eaVert`. Punctuation uses vertical forms; Latin and
+/// digits rotate as a run along the column.
 fn paint_stacked_vertical(
     cmds: &mut Vec<DrawCmd>,
     body: &TextBody,
@@ -1705,56 +1706,69 @@ fn paint_stacked_vertical(
     if inner.width <= 0.0 || inner.height <= 0.0 {
         return;
     }
-    let glyphs = collect_stacked_glyphs(body, default_color, ctx);
-    if glyphs.is_empty() {
+    let paragraphs = collect_stacked_paragraphs(body, default_color, ctx);
+    if paragraphs.iter().all(|p| p.is_empty()) {
         return;
     }
     cmds.push(DrawCmd::PushClip { rect: frame });
     let rtl = stacked_rtl(&body.vert);
     let mut col = 0usize;
-    let mut y = inner.origin.y;
-    let mut col_w = glyphs
+    let mut col_w = paragraphs
         .iter()
-        .map(|g| g.font.size * 1.15)
+        .flatten()
+        .map(|g| g.font.size)
         .fold(8.0_f32, f32::max);
-    for glyph in &glyphs {
-        let cell_h = glyph.font.size * 1.15;
-        col_w = col_w.max(glyph.font.size * 1.15);
-        if y + cell_h > inner.bottom() + 0.5 && y > inner.origin.y {
-            col += 1;
-            y = inner.origin.y;
+    for glyphs in &paragraphs {
+        let mut clusters = Vec::new();
+        for glyph in glyphs {
+            clusters.extend(cluster_run(
+                &glyph.text,
+                &glyph.font,
+                glyph.color,
+                glyph.underline,
+                false,
+                false,
+            ));
         }
-        let x = if rtl {
-            inner.right() - (col as f32 + 1.0) * col_w
-        } else {
-            inner.origin.x + col as f32 * col_w
-        };
-        if x + col_w < inner.origin.x - 0.5 || x > inner.right() + 0.5 {
-            break;
+        if clusters.is_empty() {
+            continue;
         }
-        let tw = measurer.measure(&glyph.text, &glyph.font);
-        cmds.push(DrawCmd::Text(TextRun {
-            text: glyph.text.clone(),
-            origin: Point {
-                x: x + (col_w - tw) * 0.5,
-                y: y + glyph.font.size,
-            },
-            font_family: glyph.font.family.clone(),
-            font_size: glyph.font.size,
-            bold: glyph.font.bold,
-            italic: glyph.font.italic,
-            color: glyph.color,
-            underline: glyph.underline,
-            rotation_deg: 0.0,
-        }));
-        y += cell_h;
+        for cluster in &clusters {
+            col_w = col_w.max(cluster.font.size);
+        }
+        let mut y = inner.origin.y;
+        for cluster in &clusters {
+            let cell_h = cluster_advance(cluster, measurer);
+            if y + cell_h > inner.bottom() + 0.5 && y > inner.origin.y {
+                col += 1;
+                y = inner.origin.y;
+            }
+            let x = if rtl {
+                inner.right() - (col as f32 + 1.0) * col_w
+            } else {
+                inner.origin.x + col as f32 * col_w
+            };
+            if x + col_w < inner.origin.x - 0.5 || x > inner.right() + 0.5 {
+                cmds.push(DrawCmd::PopClip);
+                return;
+            }
+            paint_cluster(cmds, cluster, x, y, col_w, measurer);
+            y += cell_h;
+        }
+        // PowerPoint eaVert starts the next paragraph in a new column.
+        col += 1;
     }
     cmds.push(DrawCmd::PopClip);
 }
 
-fn collect_stacked_glyphs(body: &TextBody, default_color: Color, ctx: &SlideCtx) -> Vec<LaidRun> {
-    let mut glyphs = Vec::new();
+fn collect_stacked_paragraphs(
+    body: &TextBody,
+    default_color: Color,
+    ctx: &SlideCtx,
+) -> Vec<Vec<LaidRun>> {
+    let mut paragraphs = Vec::new();
     for para in &body.paragraphs {
+        let mut glyphs = Vec::new();
         for run in &para.runs {
             match run {
                 ModelRun::Text(data) => {
@@ -1793,13 +1807,14 @@ fn collect_stacked_glyphs(body: &TextBody, default_color: Color, ctx: &SlideCtx)
                         color.a = 0;
                     }
                     let font = FontSpec::new(family, size.max(1.0), bold, italic);
-                    for ch in text.chars() {
-                        if ch == '\n' || ch == '\r' {
-                            continue;
-                        }
+                    let cleaned: String = text
+                        .chars()
+                        .filter(|ch| *ch != '\n' && *ch != '\r')
+                        .collect();
+                    if !cleaned.is_empty() {
                         glyphs.push(LaidRun {
-                            text: ch.to_string(),
-                            font: font.clone(),
+                            text: cleaned,
+                            font,
                             color,
                             underline: data.underline,
                         });
@@ -1809,20 +1824,19 @@ fn collect_stacked_glyphs(body: &TextBody, default_color: Color, ctx: &SlideCtx)
                 ModelRun::Math { fallback_text, .. } => {
                     if let Some(text) = fallback_text {
                         let font = FontSpec::new(ctx.minor_font.clone(), 12.0, false, true);
-                        for ch in text.chars() {
-                            glyphs.push(LaidRun {
-                                text: ch.to_string(),
-                                font: font.clone(),
-                                color: default_color,
-                                underline: false,
-                            });
-                        }
+                        glyphs.push(LaidRun {
+                            text: text.clone(),
+                            font,
+                            color: default_color,
+                            underline: false,
+                        });
                     }
                 }
             }
         }
+        paragraphs.push(glyphs);
     }
-    glyphs
+    paragraphs
 }
 
 fn inset_body(frame: Rect, body: &TextBody) -> Rect {

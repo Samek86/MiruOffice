@@ -9,6 +9,7 @@ mod line;
 mod table;
 #[cfg(test)]
 mod tests;
+mod vertical;
 
 use std::collections::HashMap;
 
@@ -19,7 +20,10 @@ use docx_model::{
 use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, Page, Point, Rect};
 
 use crate::measure::TextMeasurer;
-use line::{ParaLayoutCtx, layout_paragraph, paint_anchors, paint_paragraph, paragraph_height};
+use line::{
+    ParaLayoutCtx, WrapBox, layout_paragraph, paint_anchors, paint_paragraph, paragraph_height,
+    wrap_box_from_anchor,
+};
 use table::{LaidTable, layout_table, paint_row, table_height};
 
 const LETTER_W: f32 = 612.0;
@@ -28,6 +32,9 @@ const DEFAULT_MARGIN: f32 = 72.0;
 
 /// Lay out `doc` into real pages (section page size and margins).
 pub fn layout_document(doc: &Document, m: &dyn TextMeasurer) -> DisplayList {
+    if vertical::section_is_vertical(doc) {
+        return vertical::layout_vertical_document(doc, m);
+    }
     let mut engine = Engine::new(doc, m);
     engine.run();
     engine.finish()
@@ -123,6 +130,7 @@ struct Engine<'a> {
     col_top: f32,
     section_pieces: Vec<ColPiece>,
     had_column_break: bool,
+    page_wraps: Vec<WrapBox>,
 }
 
 impl<'a> Engine<'a> {
@@ -166,6 +174,7 @@ impl<'a> Engine<'a> {
             col_top: 0.0,
             section_pieces: Vec::new(),
             had_column_break: false,
+            page_wraps: Vec::new(),
         }
     }
 
@@ -392,6 +401,7 @@ impl<'a> Engine<'a> {
             rect: Rect::new(0.0, 0.0, geom.width, geom.height),
             color: Color::WHITE,
         }];
+        self.page_wraps.clear();
         self.pages.push(PageBuf {
             width: geom.width,
             height: geom.height,
@@ -488,21 +498,31 @@ impl<'a> Engine<'a> {
         if p.page_break_before {
             self.start_page();
         }
-        let laid = self.layout_para(p);
-        if laid.keep_next {
-            let need = paragraph_height(&laid);
+        let preview = self.layout_para(p);
+        if preview.keep_next {
+            let need = paragraph_height(&preview);
             if need > self.remaining() && self.column_started() {
                 self.next_column_or_page();
             }
         }
-        let mut line_i = 0;
-        let lines = laid.lines.clone();
-        if laid.space_before > 0.0 {
-            if laid.space_before > self.remaining() && self.column_started() {
+        if preview.space_before > 0.0 {
+            if preview.space_before > self.remaining() && self.column_started() {
                 self.next_column_or_page();
             }
-            self.y += laid.space_before;
+            self.y += preview.space_before;
         }
+        let para_top = self.y;
+        let mut wraps = self.page_wraps.clone();
+        // Collect this paragraph's anchors first so its own float shortens lines.
+        let preview_anchors = preview.anchors.clone();
+        for a in &preview_anchors {
+            if let Some(w) = wrap_box_from_anchor(a, para_top, self.section.geom.margin_top) {
+                wraps.push(w);
+            }
+        }
+        let laid = self.layout_para_at(p, para_top, &wraps);
+        let mut line_i = 0;
+        let lines = laid.lines.clone();
         while line_i < lines.len() {
             let line_h = lines[line_i].height;
             let mut need = line_h;
@@ -534,7 +554,14 @@ impl<'a> Engine<'a> {
             if let Some(page) = self.pages.last_mut() {
                 let start = page.commands.len();
                 paint_paragraph(&slice, y, &mut page.commands);
-                paint_anchors(&laid.anchors, y, &mut page.commands);
+                if line_i == 0 {
+                    paint_anchors(
+                        &laid.anchors,
+                        para_top,
+                        self.section.geom.margin_top,
+                        &mut page.commands,
+                    );
+                }
                 let end = page.commands.len();
                 self.section_pieces.push(ColPiece {
                     col,
@@ -548,10 +575,24 @@ impl<'a> Engine<'a> {
             self.y += line_h;
             line_i += 1;
         }
+        for a in &laid.anchors {
+            if let Some(w) = wrap_box_from_anchor(a, para_top, self.section.geom.margin_top) {
+                self.page_wraps.push(w);
+            }
+        }
         self.y += laid.space_after;
     }
 
     fn layout_para(&mut self, p: &docx_model::DocParagraph) -> line::LaidParagraph {
+        self.layout_para_at(p, self.y, &[])
+    }
+
+    fn layout_para_at(
+        &mut self,
+        p: &docx_model::DocParagraph,
+        origin_y: f32,
+        wraps: &[WrapBox],
+    ) -> line::LaidParagraph {
         let footnote_map = self.footnote_map.clone();
         let endnote_map = self.endnote_map.clone();
         let mut seq = |kind: &str, id: &str| -> String {
@@ -569,6 +610,10 @@ impl<'a> Engine<'a> {
             page_number: self.display_number.max(1) as u32,
             page_count: self.page_count_hint,
             footnote_seq: &mut seq,
+            wrap_boxes: wraps,
+            line_origin_y: origin_y,
+            margin_top: self.section.geom.margin_top,
+            margin_left: self.section.geom.margin_left,
         };
         layout_paragraph(p, &mut ctx)
     }
@@ -611,6 +656,10 @@ impl<'a> Engine<'a> {
                 page_number: self.display_number.max(1) as u32,
                 page_count: self.page_count_hint,
                 footnote_seq: &mut seq,
+                wrap_boxes: &[],
+                line_origin_y: self.y,
+                margin_top: self.section.geom.margin_top,
+                margin_left: self.section.geom.margin_left,
             };
             layout_table(t, &mut ctx, self.content_left())
         };
@@ -734,6 +783,10 @@ impl<'a> Engine<'a> {
                             page_number: self.display_number.max(1) as u32,
                             page_count: self.page_count_hint,
                             footnote_seq: &mut seq,
+                            wrap_boxes: &[],
+                            line_origin_y: y,
+                            margin_top: self.section.geom.margin_top,
+                            margin_left: self.section.geom.margin_left,
                         };
                         layout_table(t, &mut ctx, self.content_left())
                     };

@@ -303,17 +303,32 @@ pub fn emit_lines(
         "top" | "t" => box_rect.origin.y,
         _ => box_rect.origin.y + (box_rect.height - total_h).max(0.0),
     };
+    let rotated = rotation_deg.abs() > 0.05;
+    let cx = box_rect.origin.x + box_rect.width * 0.5;
+    let cy = box_rect.origin.y + box_rect.height * 0.5;
     for line in lines {
-        let mut x = match align_h {
-            "center" | "ctr" => box_rect.origin.x + ((box_rect.width - line.width) * 0.5).max(0.0),
-            "right" | "r" => box_rect.origin.x + (box_rect.width - line.width).max(0.0),
-            _ => box_rect.origin.x,
+        // Excel rotates around the cell centre. Place the unrotated run so its
+        // midpoint sits on that centre, then rotate each origin around it.
+        let mut x = if rotated {
+            cx - line.width * 0.5
+        } else {
+            match align_h {
+                "center" | "ctr" => {
+                    box_rect.origin.x + ((box_rect.width - line.width) * 0.5).max(0.0)
+                }
+                "right" | "r" => box_rect.origin.x + (box_rect.width - line.width).max(0.0),
+                _ => box_rect.origin.x,
+            }
         };
-        let baseline = y + line.height * 0.8;
+        let baseline = if rotated { cy } else { y + line.height * 0.8 };
         for run in &line.runs {
+            let mut origin = Point { x, y: baseline };
+            if rotated {
+                origin = rotate_around(origin, cx, cy, rotation_deg);
+            }
             cmds.push(DrawCmd::Text(TextRun {
                 text: run.text.clone(),
-                origin: Point { x, y: baseline },
+                origin,
                 font_family: run.font.family.clone(),
                 font_size: run.font.size,
                 bold: run.font.bold,
@@ -325,6 +340,73 @@ pub fn emit_lines(
             x += measurer.measure(&run.text, &run.font);
         }
         y += line.height;
+    }
+}
+
+fn rotate_around(p: Point, cx: f32, cy: f32, deg: f32) -> Point {
+    let rad = deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let dx = p.x - cx;
+    let dy = p.y - cy;
+    Point {
+        x: cx + dx * cos - dy * sin,
+        y: cy + dx * sin + dy * cos,
+    }
+}
+
+/// Excel textRotation 255: one glyph per line, centered in the cell.
+pub fn emit_stacked(
+    cmds: &mut Vec<DrawCmd>,
+    runs: &[StyledRun],
+    box_rect: Rect,
+    align_h: &str,
+    align_v: &str,
+    measurer: &dyn TextMeasurer,
+) {
+    let mut glyphs: Vec<(String, &StyledRun)> = Vec::new();
+    for run in runs {
+        for ch in run.text.chars() {
+            if ch == '\n' || ch == '\r' {
+                continue;
+            }
+            glyphs.push((ch.to_string(), run));
+        }
+    }
+    if glyphs.is_empty() {
+        return;
+    }
+    let line_h = glyphs
+        .iter()
+        .map(|(_, run)| run.font.size * 1.15)
+        .fold(1.0_f32, f32::max);
+    let total_h = line_h * glyphs.len() as f32;
+    let mut y = match align_v {
+        "center" | "ctr" => box_rect.origin.y + ((box_rect.height - total_h) * 0.5).max(0.0),
+        "top" | "t" => box_rect.origin.y,
+        _ => box_rect.origin.y + (box_rect.height - total_h).max(0.0),
+    };
+    for (text, run) in glyphs {
+        let tw = measurer.measure(&text, &run.font);
+        let x = match align_h {
+            "right" | "r" => box_rect.origin.x + (box_rect.width - tw).max(0.0),
+            "left" => box_rect.origin.x,
+            _ => box_rect.origin.x + ((box_rect.width - tw) * 0.5).max(0.0),
+        };
+        cmds.push(DrawCmd::Text(TextRun {
+            text,
+            origin: Point {
+                x,
+                y: y + run.font.size,
+            },
+            font_family: run.font.family.clone(),
+            font_size: run.font.size,
+            bold: run.font.bold,
+            italic: run.font.italic,
+            color: run.color,
+            underline: run.underline,
+            rotation_deg: 0.0,
+        }));
+        y += line_h;
     }
 }
 
@@ -378,7 +460,7 @@ pub fn runs_from_cell(
 pub fn rotation_degrees(text_rotation: Option<u32>) -> f32 {
     match text_rotation.unwrap_or(0) {
         0 => 0.0,
-        255 => 0.0, // stacked: laid out as upright v1 approximation
+        255 => 255.0, // stacked: one glyph per line, handled by emit_stacked
         n if n <= 90 => -(n as f32),
         n if n <= 180 => (n - 90) as f32,
         _ => 0.0,

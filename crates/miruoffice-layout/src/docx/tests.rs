@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use docx_model::{
     BodyElement, CellElement, DocParagraph, DocRun, DocTable, DocTableCell, DocTableRow, Document,
     NumberingInfo, SectionProps, TabStop, TextRun,
@@ -386,4 +388,171 @@ fn two_column_flow_and_column_break() {
         .filter(|c| matches!(c, DrawCmd::Line { .. }))
         .count();
     assert!(seps >= 1, "separator line should be drawn, got {seps}");
+}
+
+#[test]
+fn vertical_columns_advance_right_to_left() {
+    let mut first = para("あいうえおかきくけこさしすせそたちつてとなにぬねの");
+    first.default_font_size = Some(12.0);
+    let mut second = para("はひふへほまみむめもやゆよらりるれろわをん");
+    second.default_font_size = Some(12.0);
+    let doc = Document {
+        section: SectionProps {
+            text_direction: Some("tbRl".into()),
+            page_width: 400.0,
+            page_height: 220.0,
+            margin_top: 20.0,
+            margin_right: 20.0,
+            margin_bottom: 20.0,
+            margin_left: 20.0,
+            ..section()
+        },
+        body: vec![
+            BodyElement::Paragraph(Box::new(first)),
+            BodyElement::Paragraph(Box::new(second)),
+        ],
+        ..Document::default()
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    let first_x = texts
+        .iter()
+        .find(|t| t.0.contains('あ'))
+        .map(|t| t.1)
+        .expect("first paragraph glyph");
+    let second_x = texts
+        .iter()
+        .find(|t| t.0.contains('は'))
+        .map(|t| t.1)
+        .expect("second paragraph glyph");
+    assert!(
+        second_x < first_x - 4.0,
+        "tbRl columns should advance right-to-left: first_x={first_x} second_x={second_x} texts={texts:?}"
+    );
+}
+
+#[test]
+fn tate_chu_yoko_keeps_short_digits_horizontal() {
+    let p = DocParagraph {
+        alignment: "left".into(),
+        widow_control: true,
+        runs: vec![
+            run("令和"),
+            DocRun::Text(Box::new(TextRun {
+                text: "12".into(),
+                font_size: 12.0,
+                font_family: Some("Calibri".into()),
+                east_asian_vert: Some(true),
+                ..TextRun::default()
+            })),
+            run("月"),
+        ],
+        default_font_size: Some(12.0),
+        default_font_family: Some("Calibri".into()),
+        ..DocParagraph::default()
+    };
+    let doc = Document {
+        section: SectionProps {
+            text_direction: Some("tbRl".into()),
+            ..section()
+        },
+        body: vec![BodyElement::Paragraph(Box::new(p))],
+        ..Document::default()
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    let twelve = texts
+        .iter()
+        .find(|t| t.0 == "12")
+        .expect("tate-chu-yoko should emit the digit pair as one run");
+    let rei = texts.iter().find(|t| t.0 == "令").expect("令");
+    let wa = texts.iter().find(|t| t.0 == "和").expect("和");
+    assert!(
+        (twelve.2 - rei.2).abs() > 4.0 || (twelve.1 - rei.1).abs() < 8.0,
+        "12 should occupy one vertical cell, not two stacked digits: {texts:?}"
+    );
+    assert!(
+        wa.2 > rei.2 + 4.0,
+        "upright kana should stack downward: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|t| t.0 != "1" && t.0 != "2"),
+        "digits must not be split when eastAsianLayout vert is set: {texts:?}"
+    );
+}
+
+#[test]
+fn square_wrap_shortens_lines_beside_anchor() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../upstream-silurus/packages/docx/public/corpus/docx-010-pictures.docx");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read docx-010");
+    let doc = docx_parser::parse_docx_model_native(&bytes).expect("parse docx-010");
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let page = &list.pages[0];
+    let images: Vec<_> = page
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::ImagePath { rect, .. } => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !images.is_empty(),
+        "docx-010 should paint anchored/inline pictures"
+    );
+    let wrap_pic = images
+        .iter()
+        .max_by(|a, b| a.origin.x.partial_cmp(&b.origin.x).unwrap())
+        .copied()
+        .expect("picture");
+    let overlapping: Vec<_> = page
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(t)
+                if t.origin.y > wrap_pic.origin.y
+                    && t.origin.y < wrap_pic.origin.y + wrap_pic.height
+                    && t.origin.x < wrap_pic.origin.x =>
+            {
+                Some(t)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !overlapping.is_empty(),
+        "expected body text beside the square-wrapped picture"
+    );
+    let max_right = overlapping
+        .iter()
+        .map(|t| t.origin.x + t.font_size * t.text.chars().count() as f32 * 0.55)
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_right <= wrap_pic.origin.x + 2.0,
+        "wrapped lines should stop before the picture: text_right={max_right} pic_left={}",
+        wrap_pic.origin.x
+    );
+    let below: Vec<_> = page
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(t) if t.origin.y > wrap_pic.origin.y + wrap_pic.height + 8.0 => Some(t),
+            _ => None,
+        })
+        .collect();
+    if let Some(wide) = below.iter().max_by(|a, b| {
+        let wa = a.font_size * a.text.chars().count() as f32;
+        let wb = b.font_size * b.text.chars().count() as f32;
+        wa.partial_cmp(&wb).unwrap()
+    }) {
+        let wide_right = wide.origin.x + wide.font_size * wide.text.chars().count() as f32 * 0.5;
+        assert!(
+            wide_right > max_right - 4.0 || wide.origin.x + 40.0 > wrap_pic.origin.x,
+            "lines below the picture should be free to use the full measure"
+        );
+    }
 }
