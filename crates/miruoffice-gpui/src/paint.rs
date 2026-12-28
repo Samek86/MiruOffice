@@ -45,6 +45,32 @@ pub fn paint_display_list(frame: PaintFrame<'_>, window: &mut Window, cx: &mut A
     let Some(page) = frame.list.pages.first() else {
         return;
     };
+    paint_page(
+        PaintPage {
+            page,
+            images: frame.images,
+            scroll_x: frame.scroll_x,
+            scroll_y: frame.scroll_y,
+            zoom: frame.zoom,
+            canvas: frame.canvas,
+        },
+        window,
+        cx,
+    );
+}
+
+/// Inputs for [`paint_page`].
+pub struct PaintPage<'a> {
+    pub page: &'a miruoffice_core::Page,
+    pub images: &'a ImageTable,
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+    pub zoom: f32,
+    pub canvas: Bounds<Pixels>,
+}
+
+/// Paint one display-list page. `scroll_*` are in page points.
+pub fn paint_page(frame: PaintPage<'_>, window: &mut Window, cx: &mut App) {
     let zoom = frame.zoom.max(0.05);
     let xform = ViewXform {
         scroll_x: frame.scroll_x,
@@ -58,31 +84,21 @@ pub fn paint_display_list(frame: PaintFrame<'_>, window: &mut Window, cx: &mut A
         frame.canvas.size.width.as_f32() / zoom,
         frame.canvas.size.height.as_f32() / zoom,
     );
-    window.with_content_mask(
-        Some(ContentMask {
-            bounds: frame.canvas,
-        }),
-        |window| {
-            let mut clip_stack: Vec<Rect> = Vec::new();
-            for cmd in &page.commands {
-                if let Some(bounds) = command_bounds(cmd)
-                    && !intersects(&bounds, &visible)
-                    && !matches!(cmd, DrawCmd::PushClip { .. } | DrawCmd::PopClip)
-                {
-                    continue;
-                }
-                paint_cmd(
-                    cmd,
-                    frame.images,
-                    xform,
-                    &mut clip_stack,
-                    frame.canvas,
-                    window,
-                    cx,
-                );
+    let page = frame.page;
+    let images = frame.images;
+    let canvas = frame.canvas;
+    window.with_content_mask(Some(ContentMask { bounds: canvas }), |window| {
+        let mut clip_stack: Vec<Rect> = Vec::new();
+        for cmd in &page.commands {
+            if let Some(bounds) = command_bounds(cmd)
+                && !intersects(&bounds, &visible)
+                && !matches!(cmd, DrawCmd::PushClip { .. } | DrawCmd::PopClip)
+            {
+                continue;
             }
-        },
-    );
+            paint_cmd(cmd, images, xform, &mut clip_stack, canvas, window, cx);
+        }
+    });
 }
 
 fn paint_cmd(

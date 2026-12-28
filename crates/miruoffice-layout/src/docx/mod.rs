@@ -1,0 +1,756 @@
+//! GPUI-free layout of a DOCX [`docx_model::Document`] into a [`DisplayList`].
+//!
+//! Pagination, headers/footers, and page-number fields follow the silurus
+//! TypeScript document layout (`upstream-silurus/packages/docx/src/document-layout.ts`
+//! and `layout/flow.ts`): body blocks flow down the content box, paragraphs
+//! split by lines, tables split by rows. MIT, already noticed.
+
+mod line;
+mod table;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+
+use docx_model::{
+    BodyElement, CellElement, Document, DocxNote, HeaderFooter, HeadersFooters, PageNumType,
+    SectionGeom, SectionProps,
+};
+use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, Page, Rect};
+
+use crate::measure::TextMeasurer;
+use line::{ParaLayoutCtx, layout_paragraph, paint_anchors, paint_paragraph, paragraph_height};
+use table::{LaidTable, layout_table, paint_row, table_height};
+
+const LETTER_W: f32 = 612.0;
+const LETTER_H: f32 = 792.0;
+const DEFAULT_MARGIN: f32 = 72.0;
+
+/// Lay out `doc` into real pages (section page size and margins).
+pub fn layout_document(doc: &Document, m: &dyn TextMeasurer) -> DisplayList {
+    let mut engine = Engine::new(doc, m);
+    engine.run();
+    engine.finish()
+}
+
+struct PageGeom {
+    width: f32,
+    height: f32,
+    margin_top: f32,
+    margin_right: f32,
+    margin_bottom: f32,
+    margin_left: f32,
+    header_distance: f32,
+    footer_distance: f32,
+}
+
+impl PageGeom {
+    fn from_section(section: &SectionProps) -> Self {
+        Self {
+            width: nonzero(section.page_width as f32, LETTER_W),
+            height: nonzero(section.page_height as f32, LETTER_H),
+            margin_top: margin(section.margin_top as f32),
+            margin_right: margin(section.margin_right as f32),
+            margin_bottom: margin(section.margin_bottom as f32),
+            margin_left: margin(section.margin_left as f32),
+            header_distance: nonzero(section.header_distance as f32, 36.0),
+            footer_distance: nonzero(section.footer_distance as f32, 36.0),
+        }
+    }
+
+    fn from_geom(geom: &SectionGeom, fallback: &PageGeom) -> Self {
+        Self {
+            width: nonzero(geom.page_width as f32, fallback.width),
+            height: nonzero(geom.page_height as f32, fallback.height),
+            margin_top: margin(geom.margin_top as f32),
+            margin_right: margin(geom.margin_right as f32),
+            margin_bottom: margin(geom.margin_bottom as f32),
+            margin_left: margin(geom.margin_left as f32),
+            header_distance: nonzero(geom.header_distance as f32, fallback.header_distance),
+            footer_distance: nonzero(geom.footer_distance as f32, fallback.footer_distance),
+        }
+    }
+
+    fn content_width(&self) -> f32 {
+        (self.width - self.margin_left - self.margin_right).max(24.0)
+    }
+
+    fn content_bottom(&self) -> f32 {
+        self.height - self.margin_bottom
+    }
+}
+
+struct SectionState {
+    geom: PageGeom,
+    headers: HeadersFooters,
+    footers: HeadersFooters,
+    title_page: bool,
+    even_odd: bool,
+    page_num: Option<PageNumType>,
+}
+
+struct PageBuf {
+    width: f32,
+    height: f32,
+    commands: Vec<DrawCmd>,
+    footnotes: Vec<String>,
+}
+
+struct Engine<'a> {
+    doc: &'a Document,
+    measurer: &'a dyn TextMeasurer,
+    pages: Vec<PageBuf>,
+    section: SectionState,
+    page_number: u32,
+    display_number: i64,
+    y: f32,
+    footnote_ids: Vec<(String, String)>,
+    footnote_map: HashMap<String, usize>,
+    endnote_map: HashMap<String, usize>,
+    default_tab: f32,
+    page_count_hint: u32,
+}
+
+impl<'a> Engine<'a> {
+    fn new(doc: &'a Document, measurer: &'a dyn TextMeasurer) -> Self {
+        let geom = PageGeom::from_section(&doc.section);
+        let default_tab = doc
+            .settings
+            .as_ref()
+            .and_then(|s| s.default_tab_stop)
+            .unwrap_or(36.0) as f32;
+        let mut footnote_map = HashMap::new();
+        for (i, note) in doc.footnotes.iter().enumerate() {
+            footnote_map.insert(note.id.clone(), i + 1);
+        }
+        let mut endnote_map = HashMap::new();
+        for (i, note) in doc.endnotes.iter().enumerate() {
+            endnote_map.insert(note.id.clone(), i + 1);
+        }
+        Self {
+            doc,
+            measurer,
+            pages: Vec::new(),
+            section: SectionState {
+                geom,
+                headers: doc.headers.clone(),
+                footers: doc.footers.clone(),
+                title_page: doc.section.title_page,
+                even_odd: doc.section.even_and_odd_headers,
+                page_num: doc.section.page_num_type.clone(),
+            },
+            page_number: 0,
+            display_number: 1,
+            y: 0.0,
+            footnote_ids: Vec::new(),
+            footnote_map,
+            endnote_map,
+            default_tab,
+            page_count_hint: 1,
+        }
+    }
+
+    fn run(&mut self) {
+        // First pass counts pages so NUMPAGES fields resolve.
+        self.page_count_hint = 1;
+        self.layout_body();
+        let counted = self.pages.len().max(1) as u32;
+        if counted != self.page_count_hint {
+            self.pages.clear();
+            self.page_number = 0;
+            self.display_number = 1;
+            self.footnote_ids.clear();
+            self.section = SectionState {
+                geom: PageGeom::from_section(&self.doc.section),
+                headers: self.doc.headers.clone(),
+                footers: self.doc.footers.clone(),
+                title_page: self.doc.section.title_page,
+                even_odd: self.doc.section.even_and_odd_headers,
+                page_num: self.doc.section.page_num_type.clone(),
+            };
+            self.page_count_hint = counted;
+            self.layout_body();
+        }
+        self.layout_endnotes();
+    }
+
+    fn layout_body(&mut self) {
+        self.apply_first_section();
+        self.start_page();
+        let body = self.doc.body.clone();
+        let mut i = 0;
+        while i < body.len() {
+            match &body[i] {
+                BodyElement::Paragraph(p) => {
+                    if p.keep_next && i + 1 < body.len() {
+                        let laid = self.layout_para(p);
+                        let mut need = paragraph_height(&laid);
+                        if let BodyElement::Paragraph(next) = &body[i + 1] {
+                            let next_laid = self.layout_para(next);
+                            need += next_laid
+                                .lines
+                                .first()
+                                .map(|l| l.height + next_laid.space_before)
+                                .unwrap_or(12.0);
+                        } else {
+                            need += 12.0;
+                        }
+                        if need > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
+                            self.start_page();
+                        }
+                    }
+                    self.flow_paragraph(p);
+                    i += 1;
+                }
+                BodyElement::Table(t) => {
+                    self.flow_table(t);
+                    i += 1;
+                }
+                BodyElement::PageBreak { parity, .. } => {
+                    self.start_page();
+                    if let Some(p) = parity {
+                        self.pad_parity(p);
+                    }
+                    i += 1;
+                }
+                BodyElement::ColumnBreak { .. } => {
+                    // v1 columns are approximated as a single column.
+                    i += 1;
+                }
+                BodyElement::SectionBreak {
+                    kind,
+                    geom,
+                    headers,
+                    footers,
+                    title_page,
+                    page_num_type,
+                    ..
+                } => {
+                    let next_geom = geom
+                        .as_ref()
+                        .map(|g| PageGeom::from_geom(g, &self.section.geom))
+                        .unwrap_or_else(|| PageGeom::from_section(&self.doc.section));
+                    // The marker carries the ENDING section. Headers on the
+                    // marker belong to the section that just finished; the
+                    // following section uses the next marker or the body.
+                    let _ = (kind, headers, footers, title_page, next_geom);
+                    // `kind` is the ENDING section's start type. The following
+                    // section's start type lives on the next marker, or on
+                    // Document.section for the final section.
+                    let start_kind = upcoming_section_start(&body, i, self.doc);
+                    match start_kind.as_str() {
+                        "continuous" | "nextColumn" => {}
+                        "oddPage" => {
+                            self.start_page();
+                            self.pad_parity("odd");
+                        }
+                        "evenPage" => {
+                            self.start_page();
+                            self.pad_parity("even");
+                        }
+                        _ => {
+                            self.start_page();
+                        }
+                    }
+                    if let Some(pn) = page_num_type {
+                        if let Some(start) = pn.start {
+                            self.display_number = start;
+                        }
+                        self.section.page_num = Some(pn.clone());
+                    }
+                    // After a non-final section, subsequent body content uses
+                    // the next section's headers when we see the following
+                    // marker; until then keep flowing. The final section's
+                    // headers live on Document.
+                    if i + 1 < body.len() {
+                        self.apply_upcoming_section(&body, i);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        self.flush_footnotes();
+    }
+
+    fn apply_first_section(&mut self) {
+        for item in &self.doc.body {
+            if let BodyElement::SectionBreak {
+                headers,
+                footers,
+                title_page,
+                geom,
+                page_num_type,
+                ..
+            } = item
+            {
+                self.section.headers = (**headers).clone();
+                self.section.footers = (**footers).clone();
+                self.section.title_page = *title_page;
+                if let Some(g) = geom {
+                    self.section.geom = PageGeom::from_geom(g, &self.section.geom);
+                }
+                if let Some(pn) = page_num_type {
+                    self.section.page_num = Some(pn.clone());
+                    if let Some(start) = pn.start {
+                        self.display_number = start;
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    fn apply_upcoming_section(&mut self, body: &[BodyElement], current: usize) {
+        for item in body.iter().skip(current + 1) {
+            if let BodyElement::SectionBreak {
+                headers,
+                footers,
+                title_page,
+                geom,
+                page_num_type,
+                ..
+            } = item
+            {
+                self.section.headers = (**headers).clone();
+                self.section.footers = (**footers).clone();
+                self.section.title_page = *title_page;
+                if let Some(g) = geom {
+                    self.section.geom = PageGeom::from_geom(g, &self.section.geom);
+                }
+                if let Some(pn) = page_num_type {
+                    self.section.page_num = Some(pn.clone());
+                }
+                return;
+            }
+        }
+        self.section.headers = self.doc.headers.clone();
+        self.section.footers = self.doc.footers.clone();
+        self.section.title_page = self.doc.section.title_page;
+        self.section.even_odd = self.doc.section.even_and_odd_headers;
+        self.section.page_num = self.doc.section.page_num_type.clone();
+        self.section.geom = PageGeom::from_section(&self.doc.section);
+    }
+
+    fn start_page(&mut self) {
+        if self.page_number > 0 {
+            self.flush_footnotes();
+        }
+        self.page_number += 1;
+        if self.page_number == 1 {
+            if let Some(start) = self.section.page_num.as_ref().and_then(|p| p.start) {
+                self.display_number = start;
+            } else {
+                self.display_number = 1;
+            }
+        } else {
+            self.display_number += 1;
+        }
+        let geom = &self.section.geom;
+        let mut commands = vec![DrawCmd::FillRect {
+            rect: Rect::new(0.0, 0.0, geom.width, geom.height),
+            color: Color::WHITE,
+        }];
+        self.pages.push(PageBuf {
+            width: geom.width,
+            height: geom.height,
+            commands: std::mem::take(&mut commands),
+            footnotes: Vec::new(),
+        });
+        self.paint_header_footer();
+        self.y = self.section.geom.margin_top;
+    }
+
+    fn pad_parity(&mut self, parity: &str) {
+        let want_odd = parity == "odd";
+        let is_odd = self.page_number % 2 == 1;
+        if want_odd != is_odd {
+            self.start_page();
+        }
+    }
+
+    fn content_left(&self) -> f32 {
+        self.section.geom.margin_left
+    }
+
+    fn content_width(&self) -> f32 {
+        self.section.geom.content_width()
+    }
+
+    fn remaining(&self) -> f32 {
+        let footnote_reserve = self.footnote_reserve();
+        self.section.geom.content_bottom() - footnote_reserve - self.y
+    }
+
+    fn footnote_reserve(&self) -> f32 {
+        if self.footnote_ids.is_empty() {
+            0.0
+        } else {
+            36.0 + self.footnote_ids.len() as f32 * 14.0
+        }
+    }
+
+    fn flow_paragraph(&mut self, p: &docx_model::DocParagraph) {
+        if p.page_break_before {
+            self.start_page();
+        }
+        let laid = self.layout_para(p);
+        if laid.keep_next {
+            let need = paragraph_height(&laid);
+            if need > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
+                self.start_page();
+            }
+        }
+        let mut line_i = 0;
+        let lines = laid.lines.clone();
+        if laid.space_before > 0.0 {
+            if laid.space_before > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
+                self.start_page();
+            }
+            self.y += laid.space_before;
+        }
+        while line_i < lines.len() {
+            let line_h = lines[line_i].height;
+            let mut need = line_h;
+            // Widow/orphan (basic): keep at least two lines together when the
+            // paragraph has widow control and more than one line remains.
+            if laid.widow_control && lines.len() >= 2 {
+                if line_i == 0 && lines.len() > 1 {
+                    need = line_h + lines[1].height;
+                } else if line_i + 2 == lines.len() {
+                    need = line_h + lines[line_i + 1].height;
+                }
+            }
+            if need > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
+                if laid.keep_lines && line_i > 0 {
+                    self.start_page();
+                    line_i = 0;
+                    continue;
+                }
+                self.start_page();
+            }
+            let mut slice = laid.clone();
+            slice.space_before = 0.0;
+            slice.space_after = 0.0;
+            slice.lines = vec![lines[line_i].clone()];
+            slice.content_left = self.content_left();
+            slice.content_width = self.content_width();
+            let y = self.y;
+            if let Some(page) = self.pages.last_mut() {
+                paint_paragraph(&slice, y, &mut page.commands);
+                paint_anchors(&laid.anchors, y, &mut page.commands);
+            }
+            self.collect_notes_from_para(p);
+            self.y += line_h;
+            line_i += 1;
+        }
+        self.y += laid.space_after;
+    }
+
+    fn layout_para(&mut self, p: &docx_model::DocParagraph) -> line::LaidParagraph {
+        let footnote_map = self.footnote_map.clone();
+        let endnote_map = self.endnote_map.clone();
+        let mut seq = |kind: &str, id: &str| -> String {
+            if kind == "endnote" {
+                endnote_map.get(id).copied().unwrap_or(1).to_string()
+            } else {
+                footnote_map.get(id).copied().unwrap_or(1).to_string()
+            }
+        };
+        let mut ctx = ParaLayoutCtx {
+            measurer: self.measurer,
+            content_left: self.content_left(),
+            content_width: self.content_width(),
+            default_tab: self.default_tab,
+            page_number: self.display_number.max(1) as u32,
+            page_count: self.page_count_hint,
+            footnote_seq: &mut seq,
+        };
+        layout_paragraph(p, &mut ctx)
+    }
+
+    fn collect_notes_from_para(&mut self, p: &docx_model::DocParagraph) {
+        for run in &p.runs {
+            if let docx_model::DocRun::Text(t) = run
+                && let Some(note) = t.note_ref.as_ref()
+                && note.kind == "footnote"
+                && !note.id.is_empty()
+                && !self
+                    .footnote_ids
+                    .iter()
+                    .any(|(k, id)| k == "footnote" && id == &note.id)
+            {
+                self.footnote_ids.push(("footnote".into(), note.id.clone()));
+                if let Some(page) = self.pages.last_mut() {
+                    page.footnotes.push(note.id.clone());
+                }
+            }
+        }
+    }
+
+    fn flow_table(&mut self, t: &docx_model::DocTable) {
+        let laid = {
+            let footnote_map = self.footnote_map.clone();
+            let endnote_map = self.endnote_map.clone();
+            let mut seq = |kind: &str, id: &str| -> String {
+                if kind == "endnote" {
+                    endnote_map.get(id).copied().unwrap_or(1).to_string()
+                } else {
+                    footnote_map.get(id).copied().unwrap_or(1).to_string()
+                }
+            };
+            let mut ctx = ParaLayoutCtx {
+                measurer: self.measurer,
+                content_left: self.content_left(),
+                content_width: self.content_width(),
+                default_tab: self.default_tab,
+                page_number: self.display_number.max(1) as u32,
+                page_count: self.page_count_hint,
+                footnote_seq: &mut seq,
+            };
+            layout_table(t, &mut ctx, self.content_left())
+        };
+        self.place_table(&laid, t);
+        self.collect_notes_from_table(t);
+    }
+
+    fn place_table(&mut self, laid: &LaidTable, _src: &docx_model::DocTable) {
+        let header_rows: Vec<usize> = laid
+            .rows
+            .iter()
+            .enumerate()
+            .take_while(|(_, r)| r.is_header)
+            .map(|(i, _)| i)
+            .collect();
+        let mut i = 0;
+        while i < laid.rows.len() {
+            let row = &laid.rows[i];
+            if row.height > self.remaining() && self.y > self.section.geom.margin_top + 1.0 {
+                self.start_page();
+                if !header_rows.is_empty() && i > 0 && !row.is_header {
+                    for &h in &header_rows {
+                        self.paint_table_row(laid, h);
+                    }
+                }
+            }
+            self.paint_table_row(laid, i);
+            i += 1;
+        }
+        self.y += 6.0;
+    }
+
+    fn paint_table_row(&mut self, laid: &LaidTable, index: usize) {
+        let row = &laid.rows[index];
+        let y = self.y;
+        if let Some(page) = self.pages.last_mut() {
+            paint_row(laid, index, y, &mut page.commands);
+        }
+        self.y += row.height;
+    }
+
+    fn collect_notes_from_table(&mut self, t: &docx_model::DocTable) {
+        for row in &t.rows {
+            for cell in &row.cells {
+                for item in &cell.content {
+                    if let CellElement::Paragraph(p) = item {
+                        self.collect_notes_from_para(p);
+                    }
+                }
+            }
+        }
+    }
+
+    fn paint_header_footer(&mut self) {
+        let first = self.section.title_page
+            && (self.page_number == 1 || self.pages.len().checked_sub(1).is_some_and(|i| i == 0));
+        let even = self.page_number % 2 == 0;
+        let header_body = pick_hf(
+            &self.section.headers,
+            first && self.section.title_page,
+            even && self.section.even_odd,
+        )
+        .map(|hf| hf.body.clone());
+        let footer_body = pick_hf(
+            &self.section.footers,
+            first && self.section.title_page,
+            even && self.section.even_odd,
+        )
+        .map(|hf| hf.body.clone());
+        if let Some(body) = header_body {
+            let y = self.section.geom.header_distance;
+            self.paint_story(&body, y, true);
+        }
+        if let Some(body) = footer_body {
+            let y = self.section.geom.height
+                - self.section.geom.footer_distance
+                - self.section.geom.margin_bottom.min(36.0);
+            self.paint_story(
+                &body,
+                y.max(self.section.geom.height - self.section.geom.margin_bottom),
+                false,
+            );
+        }
+    }
+
+    fn paint_story(&mut self, body: &[BodyElement], mut y: f32, _header: bool) {
+        let body = body.to_vec();
+        for item in &body {
+            match item {
+                BodyElement::Paragraph(p) => {
+                    let laid = self.layout_para(p);
+                    let mut shifted = laid.clone();
+                    shifted.content_left = self.content_left();
+                    shifted.content_width = self.content_width();
+                    if let Some(page) = self.pages.last_mut() {
+                        paint_paragraph(&shifted, y, &mut page.commands);
+                    }
+                    y += paragraph_height(&laid);
+                }
+                BodyElement::Table(t) => {
+                    let laid = {
+                        let footnote_map = self.footnote_map.clone();
+                        let mut seq = |_k: &str, id: &str| -> String {
+                            footnote_map.get(id).copied().unwrap_or(1).to_string()
+                        };
+                        let mut ctx = ParaLayoutCtx {
+                            measurer: self.measurer,
+                            content_left: self.content_left(),
+                            content_width: self.content_width(),
+                            default_tab: self.default_tab,
+                            page_number: self.display_number.max(1) as u32,
+                            page_count: self.page_count_hint,
+                            footnote_seq: &mut seq,
+                        };
+                        layout_table(t, &mut ctx, self.content_left())
+                    };
+                    if let Some(page) = self.pages.last_mut() {
+                        let mut ty = y;
+                        for (i, row) in laid.rows.iter().enumerate() {
+                            paint_row(&laid, i, ty, &mut page.commands);
+                            ty += row.height;
+                        }
+                    }
+                    y += table_height(&laid);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn flush_footnotes(&mut self) {
+        let ids = self
+            .pages
+            .last()
+            .map(|p| p.footnotes.clone())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return;
+        }
+        let mut y = self.section.geom.content_bottom() - self.footnote_reserve() + 8.0;
+        if let Some(page) = self.pages.last_mut() {
+            page.commands.push(DrawCmd::Line {
+                from: miruoffice_core::Point {
+                    x: self.section.geom.margin_left,
+                    y,
+                },
+                to: miruoffice_core::Point {
+                    x: self.section.geom.margin_left + 144.0,
+                    y,
+                },
+                color: Color::BLACK,
+                width: 0.6,
+            });
+        }
+        y += 6.0;
+        let notes: Vec<DocxNote> = ids
+            .iter()
+            .filter_map(|id| self.doc.footnotes.iter().find(|n| n.id == *id).cloned())
+            .collect();
+        for note in notes {
+            for item in &note.content {
+                if let BodyElement::Paragraph(p) = item {
+                    let laid = self.layout_para(p);
+                    let mut shifted = laid.clone();
+                    shifted.content_left = self.content_left();
+                    if let Some(page) = self.pages.last_mut() {
+                        paint_paragraph(&shifted, y, &mut page.commands);
+                    }
+                    y += paragraph_height(&laid);
+                }
+            }
+        }
+        self.footnote_ids.clear();
+    }
+
+    fn layout_endnotes(&mut self) {
+        if self.doc.endnotes.is_empty() {
+            return;
+        }
+        if self.y > self.section.geom.margin_top + 12.0 {
+            self.y += 12.0;
+        }
+        let notes = self.doc.endnotes.clone();
+        for note in notes {
+            for item in &note.content {
+                if let BodyElement::Paragraph(p) = item {
+                    self.flow_paragraph(p);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> DisplayList {
+        let pages = if self.pages.is_empty() {
+            vec![Page {
+                width: LETTER_W,
+                height: LETTER_H,
+                commands: vec![DrawCmd::FillRect {
+                    rect: Rect::new(0.0, 0.0, LETTER_W, LETTER_H),
+                    color: Color::WHITE,
+                }],
+            }]
+        } else {
+            self.pages
+                .into_iter()
+                .map(|p| Page {
+                    width: p.width,
+                    height: p.height,
+                    commands: p.commands,
+                })
+                .collect()
+        };
+        DisplayList {
+            kind: DocumentKind::Word,
+            pages,
+        }
+    }
+}
+
+fn upcoming_section_start(body: &[BodyElement], current: usize, doc: &Document) -> String {
+    for item in body.iter().skip(current + 1) {
+        if let BodyElement::SectionBreak { kind, .. } = item {
+            return kind.clone();
+        }
+    }
+    doc.section
+        .section_start
+        .clone()
+        .unwrap_or_else(|| "nextPage".into())
+}
+
+fn pick_hf(set: &HeadersFooters, first: bool, even: bool) -> Option<&HeaderFooter> {
+    if first && set.first.is_some() {
+        set.first.as_ref()
+    } else if even && set.even.is_some() {
+        set.even.as_ref()
+    } else {
+        set.default.as_ref()
+    }
+}
+
+fn nonzero(v: f32, fallback: f32) -> f32 {
+    if v > 1.0 { v } else { fallback }
+}
+
+fn margin(v: f32) -> f32 {
+    if v.abs() < 0.01 { DEFAULT_MARGIN } else { v }
+}

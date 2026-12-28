@@ -1,16 +1,19 @@
-//! GPUI-free layout of an XLSX worksheet into a [`DisplayList`].
+//! GPUI-free layout of Office documents into a [`DisplayList`].
 //!
-//! Coordinates are points, origin at the top-left of the sheet, y down.
+//! Coordinates are points, origin at the top-left of the page or sheet, y down.
 //! Text measurement is injected so tests can run headless.
 
 mod cells;
 mod cf;
 mod color;
+mod docx;
 mod geometry;
 mod measure;
 mod numfmt;
 mod shapes;
 mod text;
+
+pub use docx::layout_document;
 
 use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, FontSpec, Page, Point, Rect};
 use xlsx_model::{SharedString, Styles, Worksheet};

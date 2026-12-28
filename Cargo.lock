@@ -3283,6 +3283,8 @@ dependencies = [
 name = "miruoffice-app"
 version = "0.1.0"
 dependencies = [
+ "docx-model",
+ "docx-parser",
  "gpui-pre",
  "gpui-pre-platform",
  "image",
@@ -3312,6 +3314,8 @@ dependencies = [
 name = "miruoffice-layout"
 version = "0.1.0"
 dependencies = [
+ "docx-model",
+ "docx-parser",
  "miruoffice-core",
  "ooxml-common",
  "xlsx-model",

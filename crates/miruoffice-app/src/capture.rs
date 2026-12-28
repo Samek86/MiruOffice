@@ -9,14 +9,17 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use gpui::{
-    AppContext as _, Context, Entity, HeadlessAppContext, IntoElement, ParentElement, Render,
-    Styled, Window, div, px, rgb, size,
-};
-use miruoffice_gpui::{GpuiMeasurer, SheetView};
-use miruoffice_layout::{LayoutContext, layout_sheet_with};
+use std::collections::HashMap;
 
-use crate::load_workbook_sheet;
+use gpui::{
+    AnyWindowHandle, AppContext as _, Context, Entity, HeadlessAppContext, IntoElement,
+    ParentElement, Render, Styled, Window, canvas, div, px, rgb, size,
+};
+use miruoffice_core::{DisplayList, Format};
+use miruoffice_gpui::{GpuiMeasurer, PaintPage, SheetView, decode_image, paint_page};
+use miruoffice_layout::{LayoutContext, layout_document, layout_sheet_with};
+
+use crate::{load_document, load_workbook_sheet};
 
 const MAX_CAPTURE_W: f32 = 2400.0;
 const MAX_CAPTURE_H: f32 = 1800.0;
@@ -25,6 +28,7 @@ const XVFB_ENV: &str = "MIRUOFFICE_CAPTURE_XVFB";
 pub struct CaptureArgs {
     pub out: PathBuf,
     pub sheet: Option<usize>,
+    pub page: Option<usize>,
     pub zoom: f32,
     pub file: PathBuf,
 }
@@ -35,16 +39,17 @@ pub fn print_help() {
 MiruOffice viewer
 
 Usage:
-  miruoffice [file.xlsx]
-  miruoffice --capture <out.png> [--sheet N] [--zoom F] <file.xlsx>
+  miruoffice [file.docx|file.xlsx]
+  miruoffice --capture <out.png> [--sheet N] [--page N] [--zoom F] <file>
   miruoffice --help
 
-Capture mode paints one worksheet to a PNG for fidelity testing.
-  --capture PATH   write the sheet PNG here
+Capture mode paints one worksheet or Word page to a PNG for fidelity testing.
+  --capture PATH   write the PNG here
   --sheet N        1-based sheet index (default: first sheet)
+  --page N         1-based Word page index (default: first page)
   --zoom F         paint zoom (default: 1)
 
-The PNG is the sheet surface at the given zoom, capped at 2400x1800,
+The PNG is the sheet or page surface at the given zoom, capped at 2400x1800,
 on a white background.
 
 Offscreen: GPUI HeadlessAppContext + wgpu, no window.
@@ -64,6 +69,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CaptureArgs>, String> {
     }
     let mut out = None;
     let mut sheet = None;
+    let mut page = None;
     let mut zoom = 1.0_f32;
     let mut file = None;
     let mut i = 0;
@@ -86,6 +92,18 @@ pub fn parse_args(args: &[String]) -> Result<Option<CaptureArgs>, String> {
                     return Err("--sheet is 1-based".into());
                 }
                 sheet = Some(n);
+            }
+            "--page" => {
+                i += 1;
+                let n: usize = args
+                    .get(i)
+                    .ok_or("--page needs a 1-based index")?
+                    .parse()
+                    .map_err(|_| "--page must be a positive integer")?;
+                if n == 0 {
+                    return Err("--page is 1-based".into());
+                }
+                page = Some(n);
             }
             "--zoom" => {
                 i += 1;
@@ -113,8 +131,9 @@ pub fn parse_args(args: &[String]) -> Result<Option<CaptureArgs>, String> {
     Ok(Some(CaptureArgs {
         out: out.ok_or("--capture needs a PNG path")?,
         sheet,
+        page,
         zoom,
-        file: file.ok_or("capture needs a workbook path")?,
+        file: file.ok_or("capture needs a document path")?,
     }))
 }
 
@@ -156,56 +175,95 @@ fn reexec_under_xvfb() -> Result<(), String> {
 }
 
 fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
-    let loaded = load_workbook_sheet(&args.file, args.sheet)?;
+    let ext = args
+        .file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_docx = matches!(
+        Format::from_extension(&ext),
+        Some(Format::Docx | Format::Docm)
+    );
+
     let platform = gpui_platform::current_platform(true);
     let text_system = platform.text_system();
     let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(()), || {
         gpui_platform::current_headless_renderer()
     });
-
     let measurer = GpuiMeasurer::from_text_system(cx.text_system().clone());
-    let (list, _) = layout_sheet_with(
-        &loaded.worksheet,
-        &measurer,
-        LayoutContext {
-            styles: Some(&loaded.styles),
-            shared_strings: &loaded.shared_strings,
-        },
-    );
-    let page = list
-        .pages
-        .first()
-        .ok_or_else(|| "layout produced no page".to_string())?;
     let zoom = args.zoom;
-    let width = (page.width * zoom).ceil().clamp(1.0, MAX_CAPTURE_W);
-    let height = (page.height * zoom).ceil().clamp(1.0, MAX_CAPTURE_H);
 
-    let images = loaded.images.clone();
-    let window = cx
-        .open_window(size(px(width), px(height)), |_, cx| {
-            cx.new(|cx| {
-                let view = cx.new(|cx| {
-                    let mut view = SheetView::new(list, cx);
-                    view.set_zoom(zoom);
-                    view.set_images(images);
-                    view
-                });
-                CaptureRoot { view }
+    let (window, width, height): (AnyWindowHandle, f32, f32) = if is_docx {
+        let loaded = load_document(&args.file)?;
+        let list = layout_document(&loaded.document, &measurer);
+        let page_index = args.page.unwrap_or(1).saturating_sub(1);
+        let page = list.pages.get(page_index).ok_or_else(|| {
+            format!(
+                "page {} is out of range ({} pages)",
+                page_index + 1,
+                list.pages.len()
+            )
+        })?;
+        let width = (page.width * zoom).ceil().clamp(1.0, MAX_CAPTURE_W);
+        let height = (page.height * zoom).ceil().clamp(1.0, MAX_CAPTURE_H);
+        let mut page_list = list.clone();
+        page_list.pages = vec![page.clone()];
+        let images = loaded.images.clone();
+        let window = cx
+            .open_window(size(px(width), px(height)), |_, cx| {
+                cx.new(|_| CapturePage {
+                    list: page_list,
+                    images,
+                    zoom,
+                })
             })
-        })
-        .map_err(|e| format!("open headless window: {e}"))?;
+            .map_err(|e| format!("open headless window: {e}"))?;
+        (window.into(), width, height)
+    } else {
+        let loaded = load_workbook_sheet(&args.file, args.sheet)?;
+        let (list, _) = layout_sheet_with(
+            &loaded.worksheet,
+            &measurer,
+            LayoutContext {
+                styles: Some(&loaded.styles),
+                shared_strings: &loaded.shared_strings,
+            },
+        );
+        let page = list
+            .pages
+            .first()
+            .ok_or_else(|| "layout produced no page".to_string())?;
+        let width = (page.width * zoom).ceil().clamp(1.0, MAX_CAPTURE_W);
+        let height = (page.height * zoom).ceil().clamp(1.0, MAX_CAPTURE_H);
+        let images = loaded.images.clone();
+        let window = cx
+            .open_window(size(px(width), px(height)), |_, cx| {
+                cx.new(|cx| {
+                    let view = cx.new(|cx| {
+                        let mut view = SheetView::new(list, cx);
+                        view.set_zoom(zoom);
+                        view.set_images(images);
+                        view
+                    });
+                    CaptureRoot { view }
+                })
+            })
+            .map_err(|e| format!("open headless window: {e}"))?;
+        (window.into(), width, height)
+    };
 
     // Test windows default to 2x; force 1x so PNG pixels match the capture size.
-    cx.simulate_window_scale_factor_change(window.into(), 1.0);
+    cx.simulate_window_scale_factor_change(window, 1.0);
     cx.run_until_parked();
-    cx.update_window(window.into(), |_, window, _| {
+    cx.update_window(window, |_, window, _| {
         window.refresh();
     })
     .map_err(|e| format!("refresh headless window: {e}"))?;
     cx.run_until_parked();
 
     let mut image = cx
-        .capture_screenshot(window.into())
+        .capture_screenshot(window)
         .map_err(|e| format!("screenshot: {e}"))?;
     let want_w = width.round() as u32;
     let want_h = height.round() as u32;
@@ -236,5 +294,46 @@ struct CaptureRoot {
 impl Render for CaptureRoot {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div().size_full().bg(rgb(0xffffff)).child(self.view.clone())
+    }
+}
+
+struct CapturePage {
+    list: DisplayList,
+    images: HashMap<String, Vec<u8>>,
+    zoom: f32,
+}
+
+impl Render for CapturePage {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let list = self.list.clone();
+        let mut table = HashMap::new();
+        for (path, bytes) in &self.images {
+            if let Some(image) = decode_image(bytes) {
+                table.insert(path.clone(), image);
+            }
+        }
+        let zoom = self.zoom;
+        div().size_full().bg(rgb(0xffffff)).child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, cx| {
+                    if let Some(page) = list.pages.first() {
+                        paint_page(
+                            PaintPage {
+                                page,
+                                images: &table,
+                                scroll_x: 0.0,
+                                scroll_y: 0.0,
+                                zoom,
+                                canvas: bounds,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
     }
 }

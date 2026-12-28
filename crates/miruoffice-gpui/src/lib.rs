@@ -49,12 +49,16 @@
 //! - **Dash:** supported through `PathBuilder::dash_array`.
 
 mod measure;
+mod page_view;
 mod paint;
 mod sheet_view;
 mod tabs;
 
 pub use measure::GpuiMeasurer;
-pub use paint::{ImageTable, PaintFrame, decode_image, paint_display_list, to_hsla};
+pub use page_view::PageView;
+pub use paint::{
+    ImageTable, PaintFrame, PaintPage, decode_image, paint_display_list, paint_page, to_hsla,
+};
 pub use sheet_view::SheetView;
 pub use tabs::{SheetTab, SheetTabBar};
 

@@ -5,15 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "GPUI-free XLSX worksheet layout to a MiruOffice display list"
+description = "GPUI-free Office layout to a MiruOffice display list"
 
 [dependencies]
 miruoffice-core = { path = "../miruoffice-core" }
 xlsx-model = { path = "../xlsx-model" }
+docx-model = { path = "../docx-model" }
 ooxml-common = { path = "../ooxml-common" }
 
 [dev-dependencies]
 xlsx-parser = { path = "../xlsx-parser" }
+docx-parser = { path = "../docx-parser" }
 
 [lints]
 workspace = true

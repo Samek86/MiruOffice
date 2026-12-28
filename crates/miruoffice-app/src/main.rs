@@ -11,9 +11,10 @@ use gpui::{
     WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
+use miruoffice_core::DrawCmd;
 use miruoffice_core::Format;
-use miruoffice_gpui::{GpuiMeasurer, SheetTab, SheetTabBar, SheetView};
-use miruoffice_layout::{LayoutContext, layout_sheet_with};
+use miruoffice_gpui::{GpuiMeasurer, PageView, SheetTab, SheetTabBar, SheetView};
+use miruoffice_layout::{LayoutContext, layout_document, layout_sheet_with};
 use xlsx_model::{SharedString as XlsxSharedString, SheetVisibility, Styles, Worksheet};
 
 use styles_json::{shared_strings_from_json, styles_from_json};
@@ -24,12 +25,18 @@ struct PendingSheet {
     images: HashMap<String, Vec<u8>>,
 }
 
+struct PendingDoc {
+    document: docx_model::Document,
+    images: HashMap<String, Vec<u8>>,
+}
+
 struct Viewer {
     path: Option<PathBuf>,
     status: SharedString,
     error: Option<SharedString>,
     loading: bool,
     sheet_view: Option<Entity<SheetView>>,
+    page_view: Option<Entity<PageView>>,
     tab_bar: Option<Entity<SheetTabBar>>,
     workbook_bytes: Option<Vec<u8>>,
     styles: Option<Styles>,
@@ -37,6 +44,7 @@ struct Viewer {
     sheets: Vec<(u32, String, Option<String>)>,
     active: usize,
     pending_sheet: Option<PendingSheet>,
+    pending_doc: Option<PendingDoc>,
     sheet_request: u64,
 }
 
@@ -44,10 +52,12 @@ impl Viewer {
     fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
         let mut viewer = Self {
             path: path.clone(),
-            status: "ファイルが指定されていません。xlsx または xlsm を開いてください。".into(),
+            status: "ファイルが指定されていません。docx / docm / xlsx / xlsm を開いてください。"
+                .into(),
             error: None,
             loading: false,
             sheet_view: None,
+            page_view: None,
             tab_bar: None,
             workbook_bytes: None,
             styles: None,
@@ -55,6 +65,7 @@ impl Viewer {
             sheets: Vec::new(),
             active: 0,
             pending_sheet: None,
+            pending_doc: None,
             sheet_request: 0,
         };
         if let Some(path) = path {
@@ -78,7 +89,7 @@ impl Viewer {
         cx.spawn(async move |this, cx| {
             let parsed = cx
                 .background_executor()
-                .spawn(async move { load_workbook(&path) })
+                .spawn(async move { load_any(&path) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.finish_open(ext, parsed, cx);
@@ -90,12 +101,12 @@ impl Viewer {
     fn finish_open(
         &mut self,
         ext: String,
-        parsed: Result<LoadedWorkbook, String>,
+        parsed: Result<LoadedFile, String>,
         cx: &mut Context<Self>,
     ) {
         self.loading = false;
         match Format::from_extension(&ext) {
-            Some(Format::Xlsx | Format::Xlsm) => {}
+            Some(Format::Xlsx | Format::Xlsm | Format::Docx | Format::Docm) => {}
             Some(_) => {
                 self.error = Some("この形式はまだ表示できません。".into());
                 self.status = self.error.clone().unwrap();
@@ -110,7 +121,8 @@ impl Viewer {
             }
         }
         match parsed {
-            Ok(loaded) => {
+            Ok(LoadedFile::Workbook(loaded)) => {
+                let loaded = *loaded;
                 self.workbook_bytes = Some(loaded.bytes);
                 self.styles = Some(loaded.styles);
                 self.shared_strings = loaded.shared_strings;
@@ -121,6 +133,21 @@ impl Viewer {
                     worksheet: loaded.worksheet,
                     images: loaded.images,
                 });
+                self.pending_doc = None;
+                self.page_view = None;
+                self.error = None;
+                self.status = "".into();
+            }
+            Ok(LoadedFile::Document(loaded)) => {
+                let loaded = *loaded;
+                self.pending_doc = Some(PendingDoc {
+                    document: loaded.document,
+                    images: loaded.images,
+                });
+                self.pending_sheet = None;
+                self.sheet_view = None;
+                self.tab_bar = None;
+                self.workbook_bytes = None;
                 self.error = None;
                 self.status = "".into();
             }
@@ -128,8 +155,10 @@ impl Viewer {
                 self.error = Some(format!("ファイルを開けませんでした: {err}").into());
                 self.status = self.error.clone().unwrap();
                 self.sheet_view = None;
+                self.page_view = None;
                 self.tab_bar = None;
                 self.pending_sheet = None;
+                self.pending_doc = None;
             }
         }
         cx.notify();
@@ -137,6 +166,13 @@ impl Viewer {
 
     fn ensure_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading || self.error.is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending_doc.take() {
+            if let Err(err) = self.show_parsed_doc(pending, window, cx) {
+                self.error = Some(format!("文書を表示できませんでした: {err}").into());
+                self.status = self.error.clone().unwrap();
+            }
             return;
         }
         let Some(pending) = self.pending_sheet.take() else {
@@ -241,6 +277,31 @@ impl Viewer {
         self.tab_bar = Some(bar);
         Ok(())
     }
+
+    fn show_parsed_doc(
+        &mut self,
+        pending: PendingDoc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let measurer = GpuiMeasurer::from_window(window.text_system().clone());
+        let list = layout_document(&pending.document, &measurer);
+        if let Some(view) = &self.page_view {
+            view.update(cx, |view, cx| {
+                view.set_display_list(list);
+                view.set_images(pending.images);
+                cx.notify();
+            });
+        } else {
+            let view = cx.new(|cx| {
+                let mut view = PageView::new(list, cx);
+                view.set_images(pending.images);
+                view
+            });
+            self.page_view = Some(view);
+        }
+        Ok(())
+    }
 }
 
 impl Render for Viewer {
@@ -263,7 +324,12 @@ impl Render for Viewer {
             .bg(rgb(0xffffff))
             .text_color(rgb(0x222222));
 
-        if self.loading || (self.sheet_view.is_none() && self.pending_sheet.is_none()) {
+        if self.loading
+            || (self.sheet_view.is_none()
+                && self.page_view.is_none()
+                && self.pending_sheet.is_none()
+                && self.pending_doc.is_none())
+        {
             let message = self.error.clone().unwrap_or_else(|| self.status.clone());
             root = root.child(
                 div()
@@ -274,6 +340,9 @@ impl Render for Viewer {
                     .child(message),
             );
         } else {
+            if let Some(view) = &self.page_view {
+                root = root.child(div().flex_1().child(view.clone()));
+            }
             if let Some(view) = &self.sheet_view {
                 root = root.child(div().flex_1().child(view.clone()));
             }
@@ -281,9 +350,10 @@ impl Render for Viewer {
                 root = root.child(bar.clone());
             }
             let zoom = self
-                .sheet_view
+                .page_view
                 .as_ref()
                 .map(|v| v.read(cx).zoom())
+                .or_else(|| self.sheet_view.as_ref().map(|v| v.read(cx).zoom()))
                 .unwrap_or(1.0);
             root = root.child(
                 div()
@@ -320,6 +390,52 @@ fn parse_sheet_with_images(
         }
     }
     Ok((worksheet, images))
+}
+
+enum LoadedFile {
+    Workbook(Box<LoadedWorkbook>),
+    Document(Box<LoadedDocument>),
+}
+
+pub(crate) struct LoadedDocument {
+    pub document: docx_model::Document,
+    pub images: HashMap<String, Vec<u8>>,
+}
+
+fn load_any(path: &Path) -> Result<LoadedFile, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match Format::from_extension(&ext) {
+        Some(Format::Docx | Format::Docm) => {
+            load_document(path).map(|doc| LoadedFile::Document(Box::new(doc)))
+        }
+        _ => load_workbook(path).map(|wb| LoadedFile::Workbook(Box::new(wb))),
+    }
+}
+
+pub(crate) fn load_document(path: &Path) -> Result<LoadedDocument, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
+        return Err("file exceeds the size cap".into());
+    }
+    let document = docx_parser::parse_docx_model_native(&bytes)?;
+    let measurer = miruoffice_layout::ApproxMeasurer;
+    let list = layout_document(&document, &measurer);
+    let mut images = HashMap::new();
+    for page in &list.pages {
+        for cmd in &page.commands {
+            if let DrawCmd::ImagePath { path, .. } = cmd
+                && !images.contains_key(path)
+                && let Ok(data) = docx_parser::extract_image(&bytes, path, None, None)
+            {
+                images.insert(path.clone(), data);
+            }
+        }
+    }
+    Ok(LoadedDocument { document, images })
 }
 
 fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
