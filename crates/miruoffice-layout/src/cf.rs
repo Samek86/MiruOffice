@@ -1,0 +1,516 @@
+use miruoffice_core::{Color, DrawCmd, Point, Rect};
+use xlsx_model::{
+    Cell, CellRange, CellValue, CfRule, CfStop, CfValue, Dxf, SharedString, Worksheet,
+};
+
+use crate::color::{lerp_color, parse_color, parse_color_str};
+use crate::geometry::SheetGrid;
+
+#[derive(Clone, Default)]
+pub struct CfPaint {
+    pub fill: Option<Color>,
+    pub font_color: Option<Color>,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub hide_value: bool,
+    pub extra: Vec<DrawCmd>,
+}
+
+pub fn evaluate_cf(
+    ws: &Worksheet,
+    grid: &SheetGrid,
+    dxfs: &[Dxf],
+    shared: &[SharedString],
+) -> std::collections::BTreeMap<(u32, u32), CfPaint> {
+    let mut out: std::collections::BTreeMap<(u32, u32), CfPaint> =
+        std::collections::BTreeMap::new();
+    let mut rules: Vec<(&CfRule, &CellRange, bool)> = Vec::new();
+    for block in &ws.conditional_formats {
+        for rule in &block.rules {
+            for range in &block.sqref {
+                rules.push((rule, range, block.first_match));
+            }
+        }
+    }
+    rules.sort_by_key(|(rule, _, _)| std::cmp::Reverse(rule_priority(rule)));
+
+    let mut stopped: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
+
+    for (rule, range, first_match) in rules {
+        for row in range.top..=range.bottom {
+            for col in range.left..=range.right {
+                if stopped.contains(&(row, col)) {
+                    continue;
+                }
+                if first_match && out.contains_key(&(row, col)) {
+                    continue;
+                }
+                let cell = find_cell(ws, row, col);
+                if let Some(paint) = apply_rule(
+                    &CfCtx {
+                        ws,
+                        grid,
+                        dxfs,
+                        shared,
+                    },
+                    rule,
+                    range,
+                    row,
+                    col,
+                    cell,
+                ) {
+                    let entry = out.entry((row, col)).or_default();
+                    merge_paint(entry, paint);
+                    if rule_stop(rule) {
+                        stopped.insert((row, col));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn merge_paint(dst: &mut CfPaint, src: CfPaint) {
+    if src.fill.is_some() {
+        dst.fill = src.fill;
+    }
+    if src.font_color.is_some() {
+        dst.font_color = src.font_color;
+    }
+    if src.bold.is_some() {
+        dst.bold = src.bold;
+    }
+    if src.italic.is_some() {
+        dst.italic = src.italic;
+    }
+    dst.hide_value |= src.hide_value;
+    dst.extra.extend(src.extra);
+}
+
+#[derive(Clone, Copy)]
+struct CfCtx<'a> {
+    ws: &'a Worksheet,
+    grid: &'a SheetGrid,
+    dxfs: &'a [Dxf],
+    shared: &'a [SharedString],
+}
+
+fn apply_rule(
+    ctx: &CfCtx<'_>,
+    rule: &CfRule,
+    range: &CellRange,
+    row: u32,
+    col: u32,
+    cell: Option<&Cell>,
+) -> Option<CfPaint> {
+    let CfCtx {
+        ws,
+        grid,
+        dxfs,
+        shared,
+    } = *ctx;
+    match rule {
+        CfRule::CellIs {
+            operator,
+            formulas,
+            dxf_id,
+            ..
+        } => {
+            if cell_is_match(cell, shared, operator, formulas) {
+                Some(dxf_paint(dxfs, *dxf_id))
+            } else {
+                None
+            }
+        }
+        CfRule::Expression {
+            formula, dxf_id, ..
+        } => {
+            if expression_match(cell, shared, formula) {
+                Some(dxf_paint(dxfs, *dxf_id))
+            } else {
+                None
+            }
+        }
+        CfRule::ColorScale { stops, .. } => {
+            let value = numeric_cell(cell, shared)?;
+            let (min, max) = range_minmax(ws, shared, range);
+            let t = if (max - min).abs() < f64::EPSILON {
+                0.5
+            } else {
+                ((value - min) / (max - min)) as f32
+            };
+            Some(CfPaint {
+                fill: Some(scale_color(stops, t)),
+                ..CfPaint::default()
+            })
+        }
+        CfRule::DataBar {
+            color,
+            min,
+            max,
+            lengths,
+            hide_value,
+            ..
+        } => {
+            let value = numeric_cell(cell, shared)?;
+            let (rmin, rmax) = range_minmax(ws, shared, range);
+            let lo = cf_bound(min, rmin, rmax);
+            let hi = cf_bound(max, rmin, rmax);
+            let t = if (hi - lo).abs() < f64::EPSILON {
+                0.0
+            } else {
+                ((value - lo) / (hi - lo)).clamp(0.0, 1.0) as f32
+            };
+            let (min_len, max_len) = lengths.unwrap_or((0, 100));
+            let frac =
+                (f32::from(min_len) + t * f32::from(max_len.saturating_sub(min_len))) / 100.0;
+            let rect = grid.cell_rect(row, col);
+            let bar = Rect::new(
+                rect.origin.x + 1.0,
+                rect.origin.y + rect.height * 0.2,
+                (rect.width - 2.0).max(0.0) * frac,
+                rect.height * 0.6,
+            );
+            let fill = parse_color(Some(color), Color::rgb(0x63, 0x8E, 0xC6));
+            Some(CfPaint {
+                hide_value: *hide_value,
+                extra: vec![DrawCmd::FillRect {
+                    rect: bar,
+                    color: fill,
+                }],
+                ..CfPaint::default()
+            })
+        }
+        CfRule::IconSet {
+            cfvos,
+            reverse,
+            hide_value,
+            ..
+        } => {
+            let value = numeric_cell(cell, shared)?;
+            let (rmin, rmax) = range_minmax(ws, shared, range);
+            let idx = icon_index(value, cfvos, rmin, rmax, *reverse);
+            let rect = grid.cell_rect(row, col);
+            let size = (rect.height * 0.6).min(10.0);
+            let cx = rect.origin.x + 2.0 + size * 0.5;
+            let cy = rect.origin.y + rect.height * 0.5;
+            let color = match idx {
+                0 => Color::rgb(0xC0, 0x00, 0x00),
+                1 => Color::rgb(0xE3, 0xB5, 0x05),
+                _ => Color::rgb(0x2E, 0x8B, 0x57),
+            };
+            Some(CfPaint {
+                hide_value: *hide_value,
+                extra: vec![DrawCmd::FillPath {
+                    segs: circle_path(cx, cy, size * 0.5),
+                    color,
+                }],
+                ..CfPaint::default()
+            })
+        }
+        CfRule::Top10 { .. } | CfRule::AboveAverage { .. } | CfRule::Other { .. } => None,
+    }
+}
+
+fn dxf_paint(dxfs: &[Dxf], dxf_id: Option<u32>) -> CfPaint {
+    let Some(id) = dxf_id else {
+        return CfPaint::default();
+    };
+    let Some(dxf) = dxfs.get(id as usize) else {
+        return CfPaint::default();
+    };
+    let fill = dxf.fill.as_ref().and_then(|fill| {
+        if fill.pattern_type == "none" && fill.gradient.is_none() {
+            None
+        } else if let Some(gradient) = &fill.gradient {
+            gradient
+                .stops
+                .first()
+                .and_then(|s| parse_color_str(&s.color))
+        } else {
+            fill.fg_color.as_deref().and_then(parse_color_str)
+        }
+    });
+    let font_color = dxf
+        .font
+        .as_ref()
+        .and_then(|f| f.color.as_deref())
+        .and_then(parse_color_str);
+    let bold = dxf
+        .font_toggles
+        .as_ref()
+        .and_then(|t| t.bold)
+        .or_else(|| dxf.font.as_ref().map(|f| f.bold));
+    let italic = dxf
+        .font_toggles
+        .as_ref()
+        .and_then(|t| t.italic)
+        .or_else(|| dxf.font.as_ref().map(|f| f.italic));
+    CfPaint {
+        fill,
+        font_color,
+        bold,
+        italic,
+        ..CfPaint::default()
+    }
+}
+
+fn cell_is_match(
+    cell: Option<&Cell>,
+    shared: &[SharedString],
+    operator: &str,
+    formulas: &[String],
+) -> bool {
+    let left_num = numeric_cell(cell, shared);
+    let left_text = cell_text(cell, shared);
+    let right = formulas
+        .first()
+        .map(|s| s.trim().trim_matches('"').to_string());
+    let right_num = right.as_ref().and_then(|s| s.parse::<f64>().ok());
+    match operator {
+        "equal" => match (left_num, right_num) {
+            (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+            _ => left_text == right.unwrap_or_default(),
+        },
+        "notEqual" => match (left_num, right_num) {
+            (Some(a), Some(b)) => (a - b).abs() >= 1e-9,
+            _ => left_text != right.unwrap_or_default(),
+        },
+        "greaterThan" => left_num.zip(right_num).is_some_and(|(a, b)| a > b),
+        "greaterThanOrEqual" => left_num.zip(right_num).is_some_and(|(a, b)| a >= b),
+        "lessThan" => left_num.zip(right_num).is_some_and(|(a, b)| a < b),
+        "lessThanOrEqual" => left_num.zip(right_num).is_some_and(|(a, b)| a <= b),
+        "between" => {
+            let hi = formulas
+                .get(1)
+                .and_then(|s| s.trim().trim_matches('"').parse::<f64>().ok());
+            match (left_num, right_num, hi) {
+                (Some(v), Some(lo), Some(hi)) => v >= lo && v <= hi,
+                _ => false,
+            }
+        }
+        "notBetween" => {
+            let hi = formulas
+                .get(1)
+                .and_then(|s| s.trim().trim_matches('"').parse::<f64>().ok());
+            match (left_num, right_num, hi) {
+                (Some(v), Some(lo), Some(hi)) => v < lo || v > hi,
+                _ => false,
+            }
+        }
+        "containsText" => right.is_some_and(|r| left_text.contains(&r)),
+        "notContains" => right.is_some_and(|r| !left_text.contains(&r)),
+        "beginsWith" => right.is_some_and(|r| left_text.starts_with(&r)),
+        "endsWith" => right.is_some_and(|r| left_text.ends_with(&r)),
+        _ => false,
+    }
+}
+
+fn expression_match(cell: Option<&Cell>, shared: &[SharedString], formula: &str) -> bool {
+    let f = formula.trim().trim_start_matches('=');
+    if let Ok(n) = f.parse::<f64>() {
+        return n != 0.0;
+    }
+    if f.eq_ignore_ascii_case("TRUE") {
+        return true;
+    }
+    if f.eq_ignore_ascii_case("FALSE") {
+        return false;
+    }
+    // Very small subset: compare the current cell's displayed text.
+    if let Some(rest) = f.strip_prefix("LEN(") {
+        let _ = rest;
+        return !cell_text(cell, shared).is_empty();
+    }
+    false
+}
+
+fn scale_color(stops: &[CfStop], t: f32) -> Color {
+    if stops.is_empty() {
+        return Color::rgb(255, 255, 255);
+    }
+    if stops.len() == 1 {
+        return parse_color(Some(&stops[0].color), Color::WHITE);
+    }
+    let t = t.clamp(0.0, 1.0);
+    if stops.len() == 2 {
+        let a = parse_color(Some(&stops[0].color), Color::WHITE);
+        let b = parse_color(Some(&stops[1].color), Color::WHITE);
+        return lerp_color(a, b, t);
+    }
+    let a = parse_color(Some(&stops[0].color), Color::WHITE);
+    let mid = parse_color(Some(&stops[1].color), Color::WHITE);
+    let b = parse_color(Some(&stops[stops.len() - 1].color), Color::WHITE);
+    if t < 0.5 {
+        lerp_color(a, mid, t * 2.0)
+    } else {
+        lerp_color(mid, b, (t - 0.5) * 2.0)
+    }
+}
+
+fn cf_bound(value: &CfValue, rmin: f64, rmax: f64) -> f64 {
+    match value.kind.as_str() {
+        "min" => rmin,
+        "max" => rmax,
+        "num" | "percent" | "percentile" => value
+            .value
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(rmin),
+        _ => value
+            .value
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(rmin),
+    }
+}
+
+fn icon_index(value: f64, cfvos: &[CfValue], rmin: f64, rmax: f64, reverse: bool) -> usize {
+    let n = cfvos.len().max(3);
+    let t = if (rmax - rmin).abs() < f64::EPSILON {
+        0.5
+    } else {
+        ((value - rmin) / (rmax - rmin)).clamp(0.0, 1.0)
+    };
+    let mut idx = ((t * n as f64).floor() as usize).min(n - 1);
+    if reverse {
+        idx = n - 1 - idx;
+    }
+    idx.min(2)
+}
+
+fn range_minmax(ws: &Worksheet, shared: &[SharedString], range: &CellRange) -> (f64, f64) {
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for row in &ws.rows {
+        if row.index < range.top || row.index > range.bottom {
+            continue;
+        }
+        for cell in &row.cells {
+            if cell.col < range.left || cell.col > range.right {
+                continue;
+            }
+            if let Some(v) = numeric_cell(Some(cell), shared) {
+                min = min.min(v);
+                max = max.max(v);
+            }
+        }
+    }
+    if !min.is_finite() {
+        (0.0, 0.0)
+    } else {
+        (min, max)
+    }
+}
+
+pub fn find_cell(ws: &Worksheet, row: u32, col: u32) -> Option<&Cell> {
+    ws.rows
+        .iter()
+        .find(|r| r.index == row)
+        .and_then(|r| r.cells.iter().find(|c| c.col == col))
+}
+
+pub fn numeric_cell(cell: Option<&Cell>, shared: &[SharedString]) -> Option<f64> {
+    let cell = cell?;
+    match &cell.value {
+        CellValue::Number { number } => Some(*number),
+        CellValue::Bool { bool } => Some(if *bool { 1.0 } else { 0.0 }),
+        CellValue::Text { text, .. } => text.parse().ok(),
+        CellValue::Shared { si } => shared.get(*si).and_then(|s| s.text.parse().ok()),
+        _ => None,
+    }
+}
+
+fn cell_text(cell: Option<&Cell>, shared: &[SharedString]) -> String {
+    let Some(cell) = cell else {
+        return String::new();
+    };
+    match &cell.value {
+        CellValue::Text { text, .. } => text.clone(),
+        CellValue::Number { number } => crate::text::format_general(*number),
+        CellValue::Bool { bool } => if *bool { "TRUE" } else { "FALSE" }.to_string(),
+        CellValue::Error { error } => error.clone(),
+        CellValue::Shared { si } => shared.get(*si).map(|s| s.text.clone()).unwrap_or_default(),
+        CellValue::Empty => String::new(),
+    }
+}
+
+fn rule_priority(rule: &CfRule) -> i32 {
+    match rule {
+        CfRule::CellIs { priority, .. }
+        | CfRule::Expression { priority, .. }
+        | CfRule::ColorScale { priority, .. }
+        | CfRule::DataBar { priority, .. }
+        | CfRule::Top10 { priority, .. }
+        | CfRule::AboveAverage { priority, .. }
+        | CfRule::IconSet { priority, .. }
+        | CfRule::Other { priority, .. } => *priority,
+    }
+}
+
+fn rule_stop(rule: &CfRule) -> bool {
+    match rule {
+        CfRule::CellIs { stop_if_true, .. }
+        | CfRule::Expression { stop_if_true, .. }
+        | CfRule::ColorScale { stop_if_true, .. }
+        | CfRule::DataBar { stop_if_true, .. }
+        | CfRule::Top10 { stop_if_true, .. }
+        | CfRule::AboveAverage { stop_if_true, .. }
+        | CfRule::IconSet { stop_if_true, .. }
+        | CfRule::Other { stop_if_true, .. } => *stop_if_true,
+    }
+}
+
+fn circle_path(cx: f32, cy: f32, r: f32) -> Vec<miruoffice_core::PathSeg> {
+    use miruoffice_core::PathSeg;
+    let k = 0.552_284_8 * r;
+    vec![
+        PathSeg::MoveTo(Point { x: cx + r, y: cy }),
+        PathSeg::CubicTo {
+            c1: Point {
+                x: cx + r,
+                y: cy + k,
+            },
+            c2: Point {
+                x: cx + k,
+                y: cy + r,
+            },
+            to: Point { x: cx, y: cy + r },
+        },
+        PathSeg::CubicTo {
+            c1: Point {
+                x: cx - k,
+                y: cy + r,
+            },
+            c2: Point {
+                x: cx - r,
+                y: cy + k,
+            },
+            to: Point { x: cx - r, y: cy },
+        },
+        PathSeg::CubicTo {
+            c1: Point {
+                x: cx - r,
+                y: cy - k,
+            },
+            c2: Point {
+                x: cx - k,
+                y: cy - r,
+            },
+            to: Point { x: cx, y: cy - r },
+        },
+        PathSeg::CubicTo {
+            c1: Point {
+                x: cx + k,
+                y: cy - r,
+            },
+            c2: Point {
+                x: cx + r,
+                y: cy - k,
+            },
+            to: Point { x: cx + r, y: cy },
+        },
+        PathSeg::Close,
+    ]
+}

@@ -1,0 +1,554 @@
+use miruoffice_core::{Color, DrawCmd, FontSpec, Point, Rect};
+use xlsx_model::{Border, BorderEdge, Cell, CellXf, Fill, Font, SharedString, Styles, Worksheet};
+
+use crate::cf::{CfPaint, find_cell};
+use crate::color::{GRIDLINE, parse_color, parse_color_str};
+use crate::geometry::SheetGrid;
+use crate::measure::TextMeasurer;
+use crate::text::{
+    cell_display_text, emit_lines, rotation_degrees, runs_from_cell, shrink_to_fit, wrap_runs,
+};
+
+const PAD: f32 = 2.0;
+
+pub struct StyleLookup<'a> {
+    pub styles: Option<&'a Styles>,
+    pub shared: &'a [SharedString],
+}
+
+pub fn draw_gridlines(cmds: &mut Vec<DrawCmd>, ws: &Worksheet, grid: &SheetGrid) {
+    if !ws.show_gridlines {
+        return;
+    }
+    let (width, height) = grid.sheet_size();
+    for col in 1..=grid.max_col {
+        let x = grid.col_left(col);
+        cmds.push(DrawCmd::Line {
+            from: Point { x, y: 0.0 },
+            to: Point { x, y: height },
+            color: GRIDLINE,
+            width: 0.5,
+        });
+    }
+    cmds.push(DrawCmd::Line {
+        from: Point { x: width, y: 0.0 },
+        to: Point {
+            x: width,
+            y: height,
+        },
+        color: GRIDLINE,
+        width: 0.5,
+    });
+    for row in 1..=grid.max_row {
+        let y = grid.row_top(row);
+        cmds.push(DrawCmd::Line {
+            from: Point { x: 0.0, y },
+            to: Point { x: width, y },
+            color: GRIDLINE,
+            width: 0.5,
+        });
+    }
+    cmds.push(DrawCmd::Line {
+        from: Point { x: 0.0, y: height },
+        to: Point {
+            x: width,
+            y: height,
+        },
+        color: GRIDLINE,
+        width: 0.5,
+    });
+}
+
+pub fn draw_fills(
+    cmds: &mut Vec<DrawCmd>,
+    ws: &Worksheet,
+    grid: &SheetGrid,
+    lookup: &StyleLookup<'_>,
+    cf: &std::collections::BTreeMap<(u32, u32), CfPaint>,
+) {
+    for_each_origin_cell(ws, |row, col, rect_rows| {
+        let rect = grid.range_rect(rect_rows.0, rect_rows.1, rect_rows.2, rect_rows.3);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let cell = find_cell(ws, row, col);
+        if let Some(fill) = cell.and_then(|c| resolved_fill(ws, lookup, c)) {
+            paint_fill(cmds, rect, fill);
+        }
+        if let Some(paint) = cf.get(&(row, col)) {
+            if let Some(color) = paint.fill {
+                cmds.push(DrawCmd::FillRect { rect, color });
+            }
+            cmds.extend(paint.extra.iter().cloned());
+        }
+    });
+}
+
+pub fn draw_borders(
+    cmds: &mut Vec<DrawCmd>,
+    ws: &Worksheet,
+    grid: &SheetGrid,
+    lookup: &StyleLookup<'_>,
+) {
+    for_each_origin_cell(ws, |row, col, rect_rows| {
+        let rect = grid.range_rect(rect_rows.0, rect_rows.1, rect_rows.2, rect_rows.3);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let Some(cell) = find_cell(ws, row, col) else {
+            return;
+        };
+        let Some(border) = resolved_border(ws, lookup, cell) else {
+            return;
+        };
+        stroke_edge(
+            cmds,
+            border.left.as_ref(),
+            rect.origin,
+            Point {
+                x: rect.origin.x,
+                y: rect.bottom(),
+            },
+        );
+        stroke_edge(
+            cmds,
+            border.right.as_ref(),
+            Point {
+                x: rect.right(),
+                y: rect.origin.y,
+            },
+            Point {
+                x: rect.right(),
+                y: rect.bottom(),
+            },
+        );
+        stroke_edge(
+            cmds,
+            border.top.as_ref(),
+            rect.origin,
+            Point {
+                x: rect.right(),
+                y: rect.origin.y,
+            },
+        );
+        stroke_edge(
+            cmds,
+            border.bottom.as_ref(),
+            Point {
+                x: rect.origin.x,
+                y: rect.bottom(),
+            },
+            Point {
+                x: rect.right(),
+                y: rect.bottom(),
+            },
+        );
+        if let Some(edge) = border.diagonal_up.as_ref() {
+            stroke_edge(
+                cmds,
+                Some(edge),
+                Point {
+                    x: rect.origin.x,
+                    y: rect.bottom(),
+                },
+                Point {
+                    x: rect.right(),
+                    y: rect.origin.y,
+                },
+            );
+        }
+        if let Some(edge) = border.diagonal_down.as_ref() {
+            stroke_edge(
+                cmds,
+                Some(edge),
+                rect.origin,
+                Point {
+                    x: rect.right(),
+                    y: rect.bottom(),
+                },
+            );
+        }
+    });
+}
+
+pub fn draw_text(
+    cmds: &mut Vec<DrawCmd>,
+    ws: &Worksheet,
+    grid: &SheetGrid,
+    lookup: &StyleLookup<'_>,
+    cf: &std::collections::BTreeMap<(u32, u32), CfPaint>,
+    measurer: &dyn TextMeasurer,
+) {
+    let hyperlinks: std::collections::BTreeSet<(u32, u32)> =
+        ws.hyperlinks.iter().map(|h| (h.row, h.col)).collect();
+
+    for_each_origin_cell(ws, |row, col, span| {
+        let rect = grid.range_rect(span.0, span.1, span.2, span.3);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        if cf.get(&(row, col)).is_some_and(|p| p.hide_value) {
+            return;
+        }
+        let Some(cell) = find_cell(ws, row, col) else {
+            return;
+        };
+        let (text, rich) = cell_display_text(&cell.value, lookup.shared, ws.show_zeros);
+        if text.is_empty() {
+            return;
+        }
+        let xf = resolved_xf(ws, lookup, cell);
+        let font_rec = resolved_font(lookup, xf);
+        let mut font = FontSpec {
+            family: font_rec
+                .and_then(|f| f.name.clone())
+                .or_else(|| ws.default_font_family.clone())
+                .unwrap_or_else(|| "Calibri".to_string()),
+            size: font_rec
+                .map(|f| f.size as f32)
+                .or(ws.default_font_size.map(|s| s as f32))
+                .unwrap_or(11.0),
+            bold: font_rec.is_some_and(|f| f.bold),
+            italic: font_rec.is_some_and(|f| f.italic),
+        };
+        if let Some(paint) = cf.get(&(row, col)) {
+            if let Some(b) = paint.bold {
+                font.bold = b;
+            }
+            if let Some(i) = paint.italic {
+                font.italic = i;
+            }
+        }
+        let mut color = parse_color(font_rec.and_then(|f| f.color.as_deref()), Color::BLACK);
+        if let Some(paint) = cf.get(&(row, col))
+            && let Some(c) = paint.font_color
+        {
+            color = c;
+        }
+        let is_link = hyperlinks.contains(&(row, col));
+        if is_link {
+            color = crate::color::HYPERLINK;
+        }
+        let underline = is_link || font_rec.is_some_and(|f| f.underline);
+        let mut runs = runs_from_cell(&text, rich.as_deref(), &font, color, underline);
+
+        let align_h = horizontal_align(xf, cell);
+        let align_v = xf.and_then(|x| x.align_v.as_deref()).unwrap_or("bottom");
+        let wrap = xf.is_some_and(|x| x.wrap_text);
+        let indent = xf.and_then(|x| x.indent).unwrap_or(0);
+        let indent_pt = indent as f32 * measurer.measure("0", &font) * 3.0;
+        let rotation = rotation_degrees(xf.and_then(|x| x.text_rotation));
+
+        let mut box_rect = Rect::new(
+            rect.origin.x
+                + PAD
+                + if align_h == "left" || align_h == "general" && !is_number(cell) {
+                    indent_pt
+                } else {
+                    0.0
+                },
+            rect.origin.y + 1.0,
+            (rect.width - PAD * 2.0 - indent_pt).max(0.0),
+            (rect.height - 2.0).max(0.0),
+        );
+
+        if xf.is_some_and(|x| x.shrink_to_fit) {
+            shrink_to_fit(&mut runs, box_rect.width, measurer);
+        }
+
+        let overflow = !wrap
+            && (align_h == "left" || align_h == "general" && !is_number(cell))
+            && span.1 == span.3;
+        if overflow {
+            let extra = overflow_width(ws, grid, lookup, row, col);
+            box_rect.width += extra;
+        } else {
+            cmds.push(DrawCmd::PushClip { rect });
+        }
+
+        let lines = wrap_runs(&runs, box_rect.width, wrap, measurer);
+        emit_lines(cmds, &lines, box_rect, align_h, align_v, rotation, measurer);
+
+        if !overflow {
+            cmds.push(DrawCmd::PopClip);
+        }
+    });
+}
+
+pub fn draw_comments_and_links(cmds: &mut Vec<DrawCmd>, ws: &Worksheet, grid: &SheetGrid) {
+    for cref in &ws.comment_refs {
+        if let Some((row, col)) = parse_a1(cref) {
+            let rect = merge_or_cell_rect(ws, grid, row, col);
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let size = 6.0_f32.min(rect.width).min(rect.height);
+            cmds.push(DrawCmd::FillPath {
+                segs: vec![
+                    miruoffice_core::PathSeg::MoveTo(Point {
+                        x: rect.right() - size,
+                        y: rect.origin.y,
+                    }),
+                    miruoffice_core::PathSeg::LineTo(Point {
+                        x: rect.right(),
+                        y: rect.origin.y,
+                    }),
+                    miruoffice_core::PathSeg::LineTo(Point {
+                        x: rect.right(),
+                        y: rect.origin.y + size,
+                    }),
+                    miruoffice_core::PathSeg::Close,
+                ],
+                color: crate::color::COMMENT,
+            });
+        }
+    }
+}
+
+fn overflow_width(
+    ws: &Worksheet,
+    grid: &SheetGrid,
+    lookup: &StyleLookup<'_>,
+    row: u32,
+    col: u32,
+) -> f32 {
+    let mut extra = 0.0;
+    let mut c = col + 1;
+    while c <= grid.max_col {
+        if grid.col_width(c) <= 0.0 {
+            c += 1;
+            continue;
+        }
+        if let Some(cell) = find_cell(ws, row, c) {
+            let (text, _) = cell_display_text(&cell.value, lookup.shared, ws.show_zeros);
+            if !text.is_empty() {
+                break;
+            }
+        }
+        extra += grid.col_width(c);
+        c += 1;
+    }
+    extra
+}
+
+fn for_each_origin_cell(ws: &Worksheet, mut f: impl FnMut(u32, u32, (u32, u32, u32, u32))) {
+    let covered = merge_cover(ws);
+    for row in &ws.rows {
+        for cell in &row.cells {
+            if covered.contains(&(cell.row, cell.col)) {
+                continue;
+            }
+            let span = merge_span(ws, cell.row, cell.col)
+                .unwrap_or((cell.row, cell.col, cell.row, cell.col));
+            f(cell.row, cell.col, span);
+        }
+    }
+    // Merged origins that have no stored cell still need fill/border from the origin.
+    for merge in &ws.merge_cells {
+        if find_cell(ws, merge.top, merge.left).is_none() {
+            f(
+                merge.top,
+                merge.left,
+                (merge.top, merge.left, merge.bottom, merge.right),
+            );
+        }
+    }
+}
+
+fn merge_cover(ws: &Worksheet) -> std::collections::BTreeSet<(u32, u32)> {
+    let mut set = std::collections::BTreeSet::new();
+    for merge in &ws.merge_cells {
+        for row in merge.top..=merge.bottom {
+            for col in merge.left..=merge.right {
+                if row != merge.top || col != merge.left {
+                    set.insert((row, col));
+                }
+            }
+        }
+    }
+    set
+}
+
+pub fn merge_span(ws: &Worksheet, row: u32, col: u32) -> Option<(u32, u32, u32, u32)> {
+    ws.merge_cells.iter().find_map(|m| {
+        if row >= m.top && row <= m.bottom && col >= m.left && col <= m.right {
+            Some((m.top, m.left, m.bottom, m.right))
+        } else {
+            None
+        }
+    })
+}
+
+pub fn merge_or_cell_rect(ws: &Worksheet, grid: &SheetGrid, row: u32, col: u32) -> Rect {
+    if let Some((t, l, b, r)) = merge_span(ws, row, col) {
+        grid.range_rect(t, l, b, r)
+    } else {
+        grid.cell_rect(row, col)
+    }
+}
+
+fn resolved_xf<'a>(ws: &Worksheet, lookup: &'a StyleLookup<'a>, cell: &Cell) -> Option<&'a CellXf> {
+    let styles = lookup.styles?;
+    let idx = cell
+        .style_index
+        .or_else(|| column_style(ws, cell.col))
+        .unwrap_or(0);
+    styles.cell_xfs.get(idx as usize)
+}
+
+fn column_style(ws: &Worksheet, col: u32) -> Option<u32> {
+    ws.col_style_ranges
+        .iter()
+        .rev()
+        .find(|r| col >= r.min && col <= r.max)
+        .map(|r| r.style_index)
+}
+
+fn resolved_font<'a>(lookup: &'a StyleLookup<'a>, xf: Option<&CellXf>) -> Option<&'a Font> {
+    let styles = lookup.styles?;
+    let id = xf.map(|x| x.font_id).unwrap_or(0);
+    styles.fonts.get(id as usize)
+}
+
+fn resolved_fill<'a>(ws: &Worksheet, lookup: &'a StyleLookup<'a>, cell: &Cell) -> Option<&'a Fill> {
+    let styles = lookup.styles?;
+    let xf = resolved_xf(ws, lookup, cell)?;
+    styles.fills.get(xf.fill_id as usize)
+}
+
+fn resolved_border<'a>(
+    ws: &Worksheet,
+    lookup: &'a StyleLookup<'a>,
+    cell: &Cell,
+) -> Option<&'a Border> {
+    let styles = lookup.styles?;
+    let xf = resolved_xf(ws, lookup, cell)?;
+    styles.borders.get(xf.border_id as usize)
+}
+
+fn paint_fill(cmds: &mut Vec<DrawCmd>, rect: Rect, fill: &Fill) {
+    if let Some(gradient) = &fill.gradient {
+        if let Some(stop) = gradient.stops.first()
+            && let Some(color) = parse_color_str(&stop.color)
+        {
+            cmds.push(DrawCmd::FillRect { rect, color });
+        }
+        return;
+    }
+    match fill.pattern_type.as_str() {
+        "none" | "" => {}
+        "solid" => {
+            if let Some(color) = fill.fg_color.as_deref().and_then(parse_color_str) {
+                cmds.push(DrawCmd::FillRect { rect, color });
+            }
+        }
+        _ => {
+            if let Some(bg) = fill.bg_color.as_deref().and_then(parse_color_str) {
+                cmds.push(DrawCmd::FillRect { rect, color: bg });
+            }
+            if let Some(fg) = fill.fg_color.as_deref().and_then(parse_color_str) {
+                // Pattern approximation: light hatch of fg over bg.
+                let step = 4.0;
+                let mut x = rect.origin.x;
+                while x < rect.right() {
+                    cmds.push(DrawCmd::Line {
+                        from: Point {
+                            x,
+                            y: rect.origin.y,
+                        },
+                        to: Point {
+                            x: (x + rect.height).min(rect.right()),
+                            y: rect.bottom(),
+                        },
+                        color: fg,
+                        width: 0.4,
+                    });
+                    x += step;
+                }
+            }
+        }
+    }
+}
+
+fn stroke_edge(cmds: &mut Vec<DrawCmd>, edge: Option<&BorderEdge>, from: Point, to: Point) {
+    let Some(edge) = edge else {
+        return;
+    };
+    if edge.style == "none" || edge.style.is_empty() {
+        return;
+    }
+    let (width, dash) = border_style(&edge.style);
+    let color = parse_color(edge.color.as_deref(), Color::BLACK);
+    if dash.is_empty() {
+        cmds.push(DrawCmd::Line {
+            from,
+            to,
+            color,
+            width,
+        });
+    } else {
+        cmds.push(DrawCmd::StrokePath {
+            segs: vec![
+                miruoffice_core::PathSeg::MoveTo(from),
+                miruoffice_core::PathSeg::LineTo(to),
+            ],
+            color,
+            width,
+            dash,
+        });
+    }
+}
+
+fn border_style(style: &str) -> (f32, Vec<f32>) {
+    match style {
+        "hair" => (0.25, Vec::new()),
+        "thin" => (0.5, Vec::new()),
+        "medium" => (1.25, Vec::new()),
+        "thick" => (2.0, Vec::new()),
+        "double" => (1.5, Vec::new()),
+        "dashed" | "mediumDashed" => (0.75, vec![3.0, 2.0]),
+        "dotted" => (0.75, vec![1.0, 1.0]),
+        "dashDot" | "mediumDashDot" => (0.75, vec![3.0, 2.0, 1.0, 2.0]),
+        "dashDotDot" | "mediumDashDotDot" => (0.75, vec![3.0, 2.0, 1.0, 2.0, 1.0, 2.0]),
+        "slantDashDot" => (1.0, vec![3.0, 2.0, 1.0, 2.0]),
+        _ => (0.5, Vec::new()),
+    }
+}
+
+fn horizontal_align(xf: Option<&CellXf>, cell: &Cell) -> &'static str {
+    match xf.and_then(|x| x.align_h.as_deref()) {
+        Some("center") => "center",
+        Some("right") => "right",
+        Some("left") => "left",
+        Some("justify") | Some("distributed") | Some("centerContinuous") => "center",
+        Some("fill") => "left",
+        _ => {
+            if is_number(cell) {
+                "right"
+            } else {
+                "left"
+            }
+        }
+    }
+}
+
+fn is_number(cell: &Cell) -> bool {
+    matches!(cell.value, xlsx_model::CellValue::Number { .. })
+}
+
+fn parse_a1(cref: &str) -> Option<(u32, u32)> {
+    let cref = cref.split('!').next_back().unwrap_or(cref);
+    let mut col = 0u32;
+    let mut i = 0;
+    let bytes = cref.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        col = col * 26 + u32::from(bytes[i].to_ascii_uppercase() - b'A' + 1);
+        i += 1;
+    }
+    let row: u32 = cref[i..].parse().ok()?;
+    if col == 0 || row == 0 {
+        None
+    } else {
+        Some((row, col))
+    }
+}

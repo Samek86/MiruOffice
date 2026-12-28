@@ -164,6 +164,27 @@ impl Rect {
     }
 }
 
+/// Font metrics used by layout measurement and by text runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontSpec {
+    pub family: String,
+    /// Size in points.
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+impl FontSpec {
+    pub fn new(family: impl Into<String>, size: f32, bold: bool, italic: bool) -> FontSpec {
+        FontSpec {
+            family: family.into(),
+            size,
+            bold,
+            italic,
+        }
+    }
+}
+
 /// A run of text sharing one style, positioned by its baseline start.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextRun {
@@ -176,6 +197,20 @@ pub struct TextRun {
     pub bold: bool,
     pub italic: bool,
     pub color: Color,
+    /// Draw a single underline under the run (hyperlinks, styled underline).
+    pub underline: bool,
+    /// Clockwise rotation in degrees around `origin`. 0 is upright.
+    pub rotation_deg: f32,
+}
+
+/// One segment of a path in page coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PathSeg {
+    MoveTo(Point),
+    LineTo(Point),
+    CubicTo { c1: Point, c2: Point, to: Point },
+    QuadTo { ctrl: Point, to: Point },
+    Close,
 }
 
 /// One drawing operation in a display list.
@@ -203,6 +238,27 @@ pub enum DrawCmd {
         rect: Rect,
         image: u32,
     },
+    /// An image placed into `rect`, referenced by its package zip path
+    /// (for example `xl/media/image1.png`). Layout does not decode bytes.
+    ImagePath {
+        rect: Rect,
+        path: String,
+    },
+    FillPath {
+        segs: Vec<PathSeg>,
+        color: Color,
+    },
+    StrokePath {
+        segs: Vec<PathSeg>,
+        color: Color,
+        width: f32,
+        /// Empty means a solid stroke. Otherwise dash/gap lengths in points.
+        dash: Vec<f32>,
+    },
+    PushClip {
+        rect: Rect,
+    },
+    PopClip,
 }
 
 /// One laid-out page (a Word page, an Excel sheet view, a PowerPoint slide).

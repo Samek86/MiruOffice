@@ -218,6 +218,16 @@ name = "miruoffice-core"
 version = "0.1.0"
 
 [[package]]
+name = "miruoffice-layout"
+version = "0.1.0"
+dependencies = [
+ "miruoffice-core",
+ "ooxml-common",
+ "xlsx-model",
+ "xlsx-parser",
+]
+
+[[package]]
 name = "nix"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

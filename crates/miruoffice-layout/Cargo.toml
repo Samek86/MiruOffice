@@ -1,0 +1,19 @@
+[package]
+name = "miruoffice-layout"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "GPUI-free XLSX worksheet layout to a MiruOffice display list"
+
+[dependencies]
+miruoffice-core = { path = "../miruoffice-core" }
+xlsx-model = { path = "../xlsx-model" }
+ooxml-common = { path = "../ooxml-common" }
+
+[dev-dependencies]
+xlsx-parser = { path = "../xlsx-parser" }
+
+[lints]
+workspace = true
