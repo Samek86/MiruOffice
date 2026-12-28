@@ -6,7 +6,8 @@ use crate::color::{GRIDLINE, parse_color, parse_color_str};
 use crate::geometry::SheetGrid;
 use crate::measure::TextMeasurer;
 use crate::text::{
-    cell_display_text, emit_lines, rotation_degrees, runs_from_cell, shrink_to_fit, wrap_runs,
+    cell_display_text_formatted, emit_lines, rotation_degrees, runs_from_cell, shrink_to_fit,
+    wrap_runs,
 };
 
 const PAD: f32 = 2.0;
@@ -193,7 +194,7 @@ pub fn draw_text(
         let Some(cell) = find_cell(ws, row, col) else {
             return;
         };
-        let (text, rich) = cell_display_text(&cell.value, lookup.shared, ws.show_zeros);
+        let (text, rich) = formatted_cell_text(ws, lookup, cell);
         if text.is_empty() {
             return;
         }
@@ -320,7 +321,7 @@ fn overflow_width(
             continue;
         }
         if let Some(cell) = find_cell(ws, row, c) {
-            let (text, _) = cell_display_text(&cell.value, lookup.shared, ws.show_zeros);
+            let (text, _) = formatted_cell_text(ws, lookup, cell);
             if !text.is_empty() {
                 break;
             }
@@ -385,6 +386,30 @@ pub fn merge_or_cell_rect(ws: &Worksheet, grid: &SheetGrid, row: u32, col: u32) 
     } else {
         grid.cell_rect(row, col)
     }
+}
+
+fn formatted_cell_text(
+    ws: &Worksheet,
+    lookup: &StyleLookup<'_>,
+    cell: &Cell,
+) -> (String, Option<Vec<xlsx_model::Run>>) {
+    let xf = resolved_xf(ws, lookup, cell);
+    let num_fmt_id = xf.map(|x| x.num_fmt_id).unwrap_or(0);
+    let custom = lookup.styles.and_then(|styles| {
+        styles
+            .num_fmts
+            .iter()
+            .find(|fmt| fmt.num_fmt_id == num_fmt_id)
+            .map(|fmt| fmt.format_code.as_str())
+    });
+    cell_display_text_formatted(
+        &cell.value,
+        lookup.shared,
+        ws.show_zeros,
+        custom,
+        num_fmt_id,
+        ws.date1904,
+    )
 }
 
 fn resolved_xf<'a>(ws: &Worksheet, lookup: &'a StyleLookup<'a>, cell: &Cell) -> Option<&'a CellXf> {

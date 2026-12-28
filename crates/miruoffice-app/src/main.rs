@@ -1,0 +1,386 @@
+//! Standalone MiruOffice viewer. Painting lives in `miruoffice-gpui`.
+
+mod styles_json;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use gpui::{
+    App, Bounds, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+};
+use gpui_platform::application;
+use miruoffice_core::Format;
+use miruoffice_gpui::{GpuiMeasurer, SheetTab, SheetTabBar, SheetView};
+use miruoffice_layout::{LayoutContext, layout_sheet_with};
+use xlsx_model::{SharedString as XlsxSharedString, SheetVisibility, Styles, Worksheet};
+
+use styles_json::{shared_strings_from_json, styles_from_json};
+
+struct PendingSheet {
+    index: usize,
+    worksheet: Worksheet,
+    images: HashMap<String, Vec<u8>>,
+}
+
+struct Viewer {
+    path: Option<PathBuf>,
+    status: SharedString,
+    error: Option<SharedString>,
+    loading: bool,
+    sheet_view: Option<Entity<SheetView>>,
+    tab_bar: Option<Entity<SheetTabBar>>,
+    workbook_bytes: Option<Vec<u8>>,
+    styles: Option<Styles>,
+    shared_strings: Vec<XlsxSharedString>,
+    sheets: Vec<(u32, String, Option<String>)>,
+    active: usize,
+    pending_sheet: Option<PendingSheet>,
+    sheet_request: u64,
+}
+
+impl Viewer {
+    fn new(path: Option<PathBuf>, cx: &mut Context<Self>) -> Self {
+        let mut viewer = Self {
+            path: path.clone(),
+            status: "ファイルが指定されていません。xlsx または xlsm を開いてください。".into(),
+            error: None,
+            loading: false,
+            sheet_view: None,
+            tab_bar: None,
+            workbook_bytes: None,
+            styles: None,
+            shared_strings: Vec::new(),
+            sheets: Vec::new(),
+            active: 0,
+            pending_sheet: None,
+            sheet_request: 0,
+        };
+        if let Some(path) = path {
+            viewer.begin_open(path, cx);
+        }
+        viewer
+    }
+
+    fn begin_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.path = Some(path.clone());
+        self.loading = true;
+        self.error = None;
+        self.status = "読み込み中…".into();
+        cx.notify();
+
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        cx.spawn(async move |this, cx| {
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { load_workbook(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_open(ext, parsed, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_open(
+        &mut self,
+        ext: String,
+        parsed: Result<LoadedWorkbook, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        match Format::from_extension(&ext) {
+            Some(Format::Xlsx | Format::Xlsm) => {}
+            Some(_) => {
+                self.error = Some("この形式はまだ表示できません。".into());
+                self.status = self.error.clone().unwrap();
+                cx.notify();
+                return;
+            }
+            None => {
+                self.error = Some("このファイル形式は開けません。".into());
+                self.status = self.error.clone().unwrap();
+                cx.notify();
+                return;
+            }
+        }
+        match parsed {
+            Ok(loaded) => {
+                self.workbook_bytes = Some(loaded.bytes);
+                self.styles = Some(loaded.styles);
+                self.shared_strings = loaded.shared_strings;
+                self.sheets = loaded.sheets;
+                self.active = loaded.first_visible;
+                self.pending_sheet = Some(PendingSheet {
+                    index: loaded.first_visible,
+                    worksheet: loaded.worksheet,
+                    images: loaded.images,
+                });
+                self.error = None;
+                self.status = "".into();
+            }
+            Err(err) => {
+                self.error = Some(format!("ファイルを開けませんでした: {err}").into());
+                self.status = self.error.clone().unwrap();
+                self.sheet_view = None;
+                self.tab_bar = None;
+                self.pending_sheet = None;
+            }
+        }
+        cx.notify();
+    }
+
+    fn ensure_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading || self.error.is_some() {
+            return;
+        }
+        let Some(pending) = self.pending_sheet.take() else {
+            return;
+        };
+        if let Err(err) = self.show_parsed_sheet(pending, window, cx) {
+            self.error = Some(format!("シートを表示できませんでした: {err}").into());
+            self.status = self.error.clone().unwrap();
+        }
+    }
+
+    fn request_sheet(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(bytes) = self.workbook_bytes.clone() else {
+            return;
+        };
+        let Some((sheet_index, name, _)) = self.sheets.get(index).cloned() else {
+            return;
+        };
+        self.sheet_request = self.sheet_request.wrapping_add(1);
+        let request = self.sheet_request;
+        self.loading = true;
+        self.status = "読み込み中…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { parse_sheet_with_images(&bytes, sheet_index, &name) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sheet_request != request {
+                    return;
+                }
+                this.loading = false;
+                match parsed {
+                    Ok((worksheet, images)) => {
+                        this.pending_sheet = Some(PendingSheet {
+                            index,
+                            worksheet,
+                            images,
+                        });
+                        this.error = None;
+                        this.status = "".into();
+                    }
+                    Err(err) => {
+                        this.error = Some(format!("シートを表示できませんでした: {err}").into());
+                        this.status = this.error.clone().unwrap();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn show_parsed_sheet(
+        &mut self,
+        pending: PendingSheet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let measurer = GpuiMeasurer::from_window(window.text_system().clone());
+        let styles = self.styles.as_ref();
+        let (list, _) = layout_sheet_with(
+            &pending.worksheet,
+            &measurer,
+            LayoutContext {
+                styles,
+                shared_strings: &self.shared_strings,
+            },
+        );
+        if let Some(view) = &self.sheet_view {
+            view.update(cx, |view, cx| {
+                view.set_display_list(list);
+                view.set_images(pending.images);
+                cx.notify();
+            });
+        } else {
+            let view = cx.new(|cx| {
+                let mut view = SheetView::new(list, cx);
+                view.set_images(pending.images);
+                view
+            });
+            self.sheet_view = Some(view);
+        }
+        self.active = pending.index;
+        let tabs: Vec<SheetTab> = self
+            .sheets
+            .iter()
+            .map(|(_, name, color)| SheetTab {
+                name: name.clone(),
+                color: color.clone(),
+            })
+            .collect();
+        let entity = cx.entity().downgrade();
+        let bar = cx.new(|_| {
+            SheetTabBar::new(tabs, pending.index).on_select(move |i, _, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    this.request_sheet(i, cx);
+                });
+            })
+        });
+        self.tab_bar = Some(bar);
+        Ok(())
+    }
+}
+
+impl Render for Viewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = &self.path {
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("MiruOffice");
+            window.set_window_title(&format!("MiruOffice — {name}"));
+        } else {
+            window.set_window_title("MiruOffice");
+        }
+        self.ensure_sheet(window, cx);
+
+        let mut root = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(0xffffff))
+            .text_color(rgb(0x222222));
+
+        if self.loading || (self.sheet_view.is_none() && self.pending_sheet.is_none()) {
+            let message = self.error.clone().unwrap_or_else(|| self.status.clone());
+            root = root.child(
+                div()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(message),
+            );
+        } else {
+            if let Some(view) = &self.sheet_view {
+                root = root.child(div().flex_1().child(view.clone()));
+            }
+            if let Some(bar) = &self.tab_bar {
+                root = root.child(bar.clone());
+            }
+            let zoom = self
+                .sheet_view
+                .as_ref()
+                .map(|v| v.read(cx).zoom())
+                .unwrap_or(1.0);
+            root = root.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_color(rgb(0x555555))
+                    .child(format!("{:.0}%", zoom * 100.0)),
+            );
+        }
+        root
+    }
+}
+
+struct LoadedWorkbook {
+    bytes: Vec<u8>,
+    styles: Styles,
+    shared_strings: Vec<XlsxSharedString>,
+    sheets: Vec<(u32, String, Option<String>)>,
+    first_visible: usize,
+    worksheet: Worksheet,
+    images: HashMap<String, Vec<u8>>,
+}
+
+fn parse_sheet_with_images(
+    bytes: &[u8],
+    sheet_index: u32,
+    name: &str,
+) -> Result<(Worksheet, HashMap<String, Vec<u8>>), String> {
+    let worksheet = xlsx_parser::parse_sheet_model_native(bytes, sheet_index, name)?;
+    let mut images = HashMap::new();
+    for image in &worksheet.images {
+        if let Ok(data) = xlsx_parser::extract_image(bytes, &image.image_path, None, None) {
+            images.insert(image.image_path.clone(), data);
+        }
+    }
+    Ok((worksheet, images))
+}
+
+fn load_workbook(path: &Path) -> Result<LoadedWorkbook, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > miruoffice_core::MAX_FILE_BYTES {
+        return Err("file exceeds the size cap".into());
+    }
+    let json = xlsx_parser::parse_xlsx(&bytes, None, None)?;
+    let value: serde_json::Value = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes)?;
+    let styles = styles_from_json(value.get("styles").unwrap_or(&serde_json::Value::Null));
+    let shared_strings = shared_strings_from_json(
+        value
+            .get("sharedStrings")
+            .unwrap_or(&serde_json::Value::Null),
+    );
+    let mut sheets = Vec::new();
+    let mut first_visible = 0;
+    let mut found_visible = false;
+    for (i, sheet) in workbook.sheets.iter().enumerate() {
+        sheets.push((i as u32, sheet.name.clone(), sheet.tab_color.clone()));
+        if !found_visible && sheet.visibility == SheetVisibility::Visible {
+            first_visible = i;
+            found_visible = true;
+        }
+    }
+    if sheets.is_empty() {
+        return Err("workbook has no sheets".into());
+    }
+    let (sheet_index, name, _) = sheets
+        .get(first_visible)
+        .cloned()
+        .ok_or_else(|| "sheet missing".to_string())?;
+    let (worksheet, images) = parse_sheet_with_images(&bytes, sheet_index, &name)?;
+    Ok(LoadedWorkbook {
+        bytes,
+        styles,
+        shared_strings,
+        sheets,
+        first_visible,
+        worksheet,
+        images,
+    })
+}
+
+fn main() {
+    let path = std::env::args().nth(1).map(PathBuf::from);
+    application().run(move |cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("MiruOffice".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            |_, cx| cx.new(|cx| Viewer::new(path.clone(), cx)),
+        )
+        .expect("open MiruOffice window");
+        cx.activate(true);
+    });
+}

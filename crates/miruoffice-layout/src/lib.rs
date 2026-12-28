@@ -8,6 +8,7 @@ mod cf;
 mod color;
 mod geometry;
 mod measure;
+mod numfmt;
 mod shapes;
 mod text;
 
@@ -17,7 +18,9 @@ use xlsx_model::{SharedString, Styles, Worksheet};
 pub use geometry::{AnchorBox, SheetGrid};
 pub use measure::{ApproxMeasurer, TextMeasurer};
 pub use miruoffice_core::FontSpec as LayoutFontSpec;
+pub use numfmt::{format_number, format_text, resolve_format_code};
 pub use shapes::{APPROXIMATED_PRESETS, IMPLEMENTED_PRESETS, path_bounds, preset_path};
+pub use text::cell_display_text;
 
 use cells::{
     StyleLookup, draw_borders, draw_comments_and_links, draw_fills, draw_gridlines, draw_text,

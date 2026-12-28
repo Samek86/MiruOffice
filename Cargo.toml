@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/miruoffice-core",
     "crates/miruoffice-layout",
+    "crates/miruoffice-gpui",
+    "crates/miruoffice-app",
     "crates/ooxml-common",
     "crates/xlsx-model",
     "crates/xlsx-parser",

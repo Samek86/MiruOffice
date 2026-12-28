@@ -1,0 +1,29 @@
+[package]
+name = "miruoffice-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone MiruOffice viewer"
+
+[[bin]]
+name = "miruoffice"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14" }
+miruoffice-core = { path = "../miruoffice-core" }
+miruoffice-gpui = { path = "../miruoffice-gpui" }
+miruoffice-layout = { path = "../miruoffice-layout" }
+serde_json = "1"
+xlsx-model = { path = "../xlsx-model" }
+xlsx-parser = { path = "../xlsx-parser" }
+
+# GPUI's Linux platform: without a window system it runs headless and opens no window.
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", features = ["wayland", "x11"] }
+
+[lints]
+workspace = true

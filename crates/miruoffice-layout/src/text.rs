@@ -24,21 +24,39 @@ pub fn cell_display_text(
     shared: &[SharedString],
     show_zeros: bool,
 ) -> (String, Option<Vec<Run>>) {
+    cell_display_text_formatted(value, shared, show_zeros, None, 0, false)
+}
+
+/// Same as [`cell_display_text`], applying an Excel number format when present.
+pub fn cell_display_text_formatted(
+    value: &CellValue,
+    shared: &[SharedString],
+    show_zeros: bool,
+    format_code: Option<&str>,
+    num_fmt_id: u32,
+    date1904: bool,
+) -> (String, Option<Vec<Run>>) {
+    let code = crate::numfmt::resolve_format_code(num_fmt_id, format_code);
     match value {
         CellValue::Empty => (String::new(), None),
-        CellValue::Text { text, runs, .. } => (text.clone(), runs.clone()),
+        CellValue::Text { text, runs, .. } => {
+            (crate::numfmt::format_text(text, &code), runs.clone())
+        }
         CellValue::Number { number } => {
             if !show_zeros && *number == 0.0 {
                 (String::new(), None)
             } else {
-                (format_general(*number), None)
+                (crate::numfmt::format_number(*number, &code, date1904), None)
             }
         }
-        CellValue::Bool { bool } => (if *bool { "TRUE" } else { "FALSE" }.to_string(), None),
+        CellValue::Bool { bool } => {
+            let text = if *bool { "TRUE" } else { "FALSE" };
+            (crate::numfmt::format_text(text, &code), None)
+        }
         CellValue::Error { error } => (error.clone(), None),
         CellValue::Shared { si } => shared
             .get(*si)
-            .map(|s| (s.text.clone(), s.runs.clone()))
+            .map(|s| (crate::numfmt::format_text(&s.text, &code), s.runs.clone()))
             .unwrap_or_default(),
     }
 }
