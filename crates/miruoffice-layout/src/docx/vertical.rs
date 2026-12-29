@@ -1,7 +1,7 @@
 //! Vertical (`tbRl`) section layout: columns run right-to-left, glyphs top-to-bottom.
 
 use docx_model::{BodyElement, DocParagraph, Document};
-use miruoffice_core::{DisplayList, DocumentKind, DrawCmd, Page, Rect};
+use miruoffice_core::{DisplayList, DocumentKind, Page};
 
 use super::line::{ParaLayoutCtx, flatten_runs_for_vertical, style_font};
 use crate::measure::TextMeasurer;
@@ -37,7 +37,7 @@ pub(crate) fn layout_vertical_document(doc: &Document, measurer: &dyn TextMeasur
     let content_right = page_w - margin_right;
     let rtl = columns_rtl(doc.section.text_direction.as_deref());
 
-    let mut pages: Vec<Page> = vec![blank_page(page_w, page_h)];
+    let mut pages: Vec<Page> = vec![blank_page(doc, page_w, page_h)];
     let grid_pitch = doc
         .section
         .doc_grid_line_pitch
@@ -65,6 +65,7 @@ pub(crate) fn layout_vertical_document(doc: &Document, measurer: &dyn TextMeasur
             line_origin_y: content_top,
             margin_top,
             margin_left,
+            page_height: page_h,
         };
         let clusters = paragraph_clusters(p, &mut ctx);
         if clusters.is_empty() {
@@ -93,7 +94,7 @@ pub(crate) fn layout_vertical_document(doc: &Document, measurer: &dyn TextMeasur
                     x + col_w > content_right + 0.5
                 };
                 if overflow {
-                    pages.push(blank_page(page_w, page_h));
+                    pages.push(blank_page(doc, page_w, page_h));
                     cursor = if rtl { content_right } else { content_left };
                     x = if rtl { cursor - col_w } else { cursor };
                 }
@@ -115,7 +116,7 @@ pub(crate) fn layout_vertical_document(doc: &Document, measurer: &dyn TextMeasur
             cursor > content_right + 0.5
         };
         if overflow {
-            pages.push(blank_page(page_w, page_h));
+            pages.push(blank_page(doc, page_w, page_h));
             cursor = if rtl { content_right } else { content_left };
         }
     }
@@ -156,14 +157,11 @@ fn paragraph_clusters(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) -> Vec<Vert
     clusters
 }
 
-fn blank_page(width: f32, height: f32) -> Page {
+fn blank_page(doc: &Document, width: f32, height: f32) -> Page {
     Page {
         width,
         height,
-        commands: vec![DrawCmd::FillRect {
-            rect: Rect::new(0.0, 0.0, width, height),
-            color: miruoffice_core::Color::WHITE,
-        }],
+        commands: super::page_background_cmds(doc, width, height),
     }
 }
 

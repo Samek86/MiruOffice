@@ -436,9 +436,19 @@ fn parse_shifted_ref(atom: &str, range: &CellRange, row: u32, col: u32) -> Optio
     if i == col_start {
         return None;
     }
+    // Excel columns stop at XFD (3 letters). Longer letter runs are function
+    // names such as COUNTIFS, not A1 references, and used to overflow u32.
+    if i - col_start > 3 {
+        return None;
+    }
     let mut ref_col = 0u32;
     for b in &bytes[col_start..i] {
-        ref_col = ref_col * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1);
+        ref_col = ref_col
+            .checked_mul(26)?
+            .checked_add(u32::from(b.to_ascii_uppercase() - b'A' + 1))?;
+    }
+    if ref_col == 0 || ref_col > 16_384 {
+        return None;
     }
     let abs_row = bytes.get(i) == Some(&b'$');
     if abs_row {

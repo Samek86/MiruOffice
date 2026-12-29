@@ -288,13 +288,19 @@ impl Viewer {
     ) -> Result<(), String> {
         let measurer = GpuiMeasurer::from_window(window.text_system().clone());
         let styles = self.styles.as_ref();
+        let others = if let Some(bytes) = self.workbook_bytes.as_deref() {
+            parse_sibling_sheets(bytes, &self.sheets, pending.index)
+        } else {
+            Vec::new()
+        };
+        let other_refs: Vec<&Worksheet> = others.iter().collect();
         let (list, _) = layout_sheet_with(
             &pending.worksheet,
             &measurer,
             LayoutContext {
                 styles,
                 shared_strings: &self.shared_strings,
-                other_sheets: &[],
+                other_sheets: &other_refs,
             },
         );
         if let Some(view) = &self.sheet_view {
@@ -463,6 +469,27 @@ pub(crate) struct LoadedWorkbook {
     first_visible: usize,
     worksheet: Worksheet,
     images: HashMap<String, Vec<u8>>,
+}
+
+/// Parse every sheet except `current` so layout can resolve `Sheet2!A1` formulas.
+///
+/// Capture does the same with `xlsx_parser::parse_sheet_model_native`. The
+/// viewer uses `parse_sheet_with_images` so legacy `.xls` siblings parse too.
+fn parse_sibling_sheets(
+    bytes: &[u8],
+    sheets: &[(u32, String, Option<String>)],
+    current: usize,
+) -> Vec<Worksheet> {
+    let mut others = Vec::new();
+    for (index, (sheet_index, name, _)) in sheets.iter().enumerate() {
+        if index == current {
+            continue;
+        }
+        if let Ok((sheet, _)) = parse_sheet_with_images(bytes, *sheet_index, name) {
+            others.push(sheet);
+        }
+    }
+    others
 }
 
 fn parse_sheet_with_images(

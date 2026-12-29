@@ -1902,11 +1902,20 @@ fn custom_path(path: &[PathCmd], rect: Rect) -> Vec<PathSeg> {
                 st_ang,
                 sw_ang,
             } => {
-                let steps = 8;
+                // ECMA-376 §20.1.9.3: the pen lies on the ellipse at stAng.
+                // Derive the centre from the pen, then sweep swAng.
+                if *wr <= 0.0 || *hr <= 0.0 {
+                    continue;
+                }
+                let st = st_ang.to_radians();
+                let sw = sw_ang.to_radians();
+                let ecx = cx - st.cos() * wr;
+                let ecy = cy - st.sin() * hr;
+                let steps = 16;
                 for i in 1..=steps {
-                    let a = (*st_ang + *sw_ang * (i as f64) / steps as f64).to_radians();
-                    let x = cx + wr * a.cos();
-                    let y = cy + hr * a.sin();
+                    let a = st + sw * (i as f64) / steps as f64;
+                    let x = ecx + wr * a.cos();
+                    let y = ecy + hr * a.sin();
                     segs.push(PathSeg::LineTo(map(x, y)));
                     cx = x;
                     cy = y;

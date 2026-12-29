@@ -556,3 +556,111 @@ fn square_wrap_shortens_lines_beside_anchor() {
         );
     }
 }
+
+#[test]
+fn page_background_theme_tint_paints_cyan() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../upstream-silurus/packages/docx/public/corpus/docx-091-background-theme-tint.docx",
+    );
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read docx-091");
+    let doc = docx_parser::parse_docx_model_native(&bytes).expect("parse docx-091");
+    assert!(
+        doc.page_background.is_some(),
+        "docx-091 should carry a page background"
+    );
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let fill = list.pages[0].commands.iter().find_map(|c| match c {
+        DrawCmd::FillRect { color, .. } => Some(*color),
+        _ => None,
+    });
+    let color = fill.expect("page fill");
+    assert!(
+        color.g > 180 && color.b > 180 && color.r < 180,
+        "theme accent background should be cyan, got {color:?}"
+    );
+}
+
+#[test]
+fn header_footer_page_bands_are_painted() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../upstream-silurus/packages/docx/public/corpus/docx-047-background-pictures.docx",
+    );
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read docx-047");
+    let doc = docx_parser::parse_docx_model_native(&bytes).expect("parse docx-047");
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let page = &list.pages[0];
+    let bands: Vec<_> = page
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::ImagePath { rect, path } if path.contains("image1.png") => Some(*rect),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        bands.iter().any(|r| r.origin.y < 1.0 && r.height > 20.0),
+        "header band should sit on the page top, got {bands:?}"
+    );
+    assert!(
+        bands
+            .iter()
+            .any(|r| r.origin.y + r.height > page.height - 1.0 && r.height > 20.0),
+        "footer band should sit on the page bottom, got {bands:?}"
+    );
+}
+
+#[test]
+fn vml_page_gradient_repeats_down_the_page() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../upstream-silurus/packages/docx/public/corpus/docx-092-background-vml-gradient.docx",
+    );
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read docx-092");
+    let doc = docx_parser::parse_docx_model_native(&bytes).expect("parse docx-092");
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let fills: Vec<_> = list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::FillRect { rect, color } if rect.width > 500.0 && rect.height < 4.0 => {
+                Some((rect.origin.y, *color))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        fills.len() > 40,
+        "tiled page gradient should emit many bands, got {}",
+        fills.len()
+    );
+    let cyan = |c: miruoffice_core::Color| c.g > 180 && c.b > 180 && c.r < 80;
+    let pale = |c: miruoffice_core::Color| c.r > 230 && c.g > 230 && c.b > 230;
+    let mut cyan_runs = 0;
+    let mut pale_runs = 0;
+    let mut prev_cyan = false;
+    let mut prev_pale = false;
+    for (_, color) in &fills {
+        let is_cyan = cyan(*color);
+        let is_pale = pale(*color);
+        if is_cyan && !prev_cyan {
+            cyan_runs += 1;
+        }
+        if is_pale && !prev_pale {
+            pale_runs += 1;
+        }
+        prev_cyan = is_cyan;
+        prev_pale = is_pale;
+    }
+    assert!(
+        cyan_runs >= 4 && pale_runs >= 4,
+        "Word repeats the VML page brush; cyan_runs={cyan_runs} pale_runs={pale_runs}"
+    );
+}

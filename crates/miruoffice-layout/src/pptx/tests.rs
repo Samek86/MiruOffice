@@ -297,3 +297,54 @@ fn ea_vert_columns_run_right_to_left() {
         end.origin.x
     );
 }
+
+#[test]
+fn custom_geometry_arcto_quarter_ellipse_stays_in_field() {
+    let pres = parse("pptx-016-custom-geometry.pptx");
+    let list = layout_presentation(&pres, &ApproxMeasurer);
+    let page = &list.pages[0];
+    let mut cyan_bounds: Option<(f32, f32, f32, f32)> = None;
+    for cmd in &page.commands {
+        if let DrawCmd::FillPath { segs, color } = cmd
+            && color.g > 150
+            && color.b > 150
+            && color.r < 80
+        {
+            let mut min_x = f32::MAX;
+            let mut min_y = f32::MAX;
+            let mut max_x = f32::MIN;
+            let mut max_y = f32::MIN;
+            for seg in segs {
+                let pts: Vec<(f32, f32)> = match seg {
+                    PathSeg::MoveTo(p) | PathSeg::LineTo(p) => vec![(p.x, p.y)],
+                    PathSeg::CubicTo { to, .. } | PathSeg::QuadTo { to, .. } => {
+                        vec![(to.x, to.y)]
+                    }
+                    PathSeg::Close => vec![],
+                };
+                for (x, y) in pts {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+            cyan_bounds = Some((min_x, min_y, max_x, max_y));
+        }
+    }
+    let (min_x, min_y, max_x, max_y) = cyan_bounds.expect("cyan quarter ellipse");
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    assert!(
+        w > 40.0 && h > 40.0,
+        "quarter ellipse should have visible size, got {w}x{h}"
+    );
+    assert!(
+        w < 280.0 && h < 280.0,
+        "arcTo must not explode into a slide-sized triangle, got {w}x{h}"
+    );
+    assert!(
+        (w - h).abs() < 40.0,
+        "quarter ellipse field should be roughly square, got {w}x{h}"
+    );
+}

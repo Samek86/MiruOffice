@@ -15,10 +15,11 @@ use std::collections::HashMap;
 
 use docx_model::{
     BodyElement, CellElement, ColumnsSpec, Document, DocxNote, HeaderFooter, HeadersFooters,
-    PageNumType, SectionGeom, SectionProps,
+    PageNumType, SectionGeom, SectionProps, ShapeFill,
 };
 use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, Page, Point, Rect};
 
+use crate::color::{lerp_color, parse_color_str};
 use crate::measure::TextMeasurer;
 use line::{
     ParaLayoutCtx, WrapBox, layout_paragraph, paint_anchors, paint_paragraph, paragraph_height,
@@ -397,10 +398,7 @@ impl<'a> Engine<'a> {
             self.display_number += 1;
         }
         let geom = &self.section.geom;
-        let mut commands = vec![DrawCmd::FillRect {
-            rect: Rect::new(0.0, 0.0, geom.width, geom.height),
-            color: Color::WHITE,
-        }];
+        let mut commands = page_background_cmds(self.doc, geom.width, geom.height);
         self.page_wraps.clear();
         self.pages.push(PageBuf {
             width: geom.width,
@@ -614,6 +612,7 @@ impl<'a> Engine<'a> {
             line_origin_y: origin_y,
             margin_top: self.section.geom.margin_top,
             margin_left: self.section.geom.margin_left,
+            page_height: self.section.geom.height,
         };
         layout_paragraph(p, &mut ctx)
     }
@@ -660,6 +659,7 @@ impl<'a> Engine<'a> {
                 line_origin_y: self.y,
                 margin_top: self.section.geom.margin_top,
                 margin_left: self.section.geom.margin_left,
+                page_height: self.section.geom.height,
             };
             layout_table(t, &mut ctx, self.content_left())
         };
@@ -760,12 +760,18 @@ impl<'a> Engine<'a> {
         for item in &body {
             match item {
                 BodyElement::Paragraph(p) => {
-                    let laid = self.layout_para(p);
+                    let laid = self.layout_para_at(p, y, &[]);
                     let mut shifted = laid.clone();
                     shifted.content_left = self.content_left();
                     shifted.content_width = self.content_width();
                     if let Some(page) = self.pages.last_mut() {
                         paint_paragraph(&shifted, y, &mut page.commands);
+                        paint_anchors(
+                            &laid.anchors,
+                            y,
+                            self.section.geom.margin_top,
+                            &mut page.commands,
+                        );
                     }
                     y += paragraph_height(&laid);
                 }
@@ -787,6 +793,7 @@ impl<'a> Engine<'a> {
                             line_origin_y: y,
                             margin_top: self.section.geom.margin_top,
                             margin_left: self.section.geom.margin_left,
+                            page_height: self.section.geom.height,
                         };
                         layout_table(t, &mut ctx, self.content_left())
                     };
@@ -945,10 +952,7 @@ impl<'a> Engine<'a> {
             vec![Page {
                 width: LETTER_W,
                 height: LETTER_H,
-                commands: vec![DrawCmd::FillRect {
-                    rect: Rect::new(0.0, 0.0, LETTER_W, LETTER_H),
-                    color: Color::WHITE,
-                }],
+                commands: page_background_cmds(self.doc, LETTER_W, LETTER_H),
             }]
         } else {
             self.pages
@@ -965,6 +969,135 @@ impl<'a> Engine<'a> {
             pages,
         }
     }
+}
+
+/// Paint `w:background` / VML page fills under every page, or white.
+pub(crate) fn page_background_cmds(doc: &Document, width: f32, height: f32) -> Vec<DrawCmd> {
+    let rect = Rect::new(0.0, 0.0, width, height);
+    let mut cmds = Vec::new();
+    let Some(bg) = doc.page_background.as_ref() else {
+        cmds.push(DrawCmd::FillRect {
+            rect,
+            color: Color::WHITE,
+        });
+        return cmds;
+    };
+    let base = bg
+        .color
+        .as_deref()
+        .and_then(parse_color_str)
+        .unwrap_or(Color::WHITE);
+    cmds.push(DrawCmd::FillRect { rect, color: base });
+    for fill in &bg.fills {
+        paint_page_fill(&mut cmds, fill, rect);
+    }
+    cmds
+}
+
+fn paint_page_fill(cmds: &mut Vec<DrawCmd>, fill: &ShapeFill, rect: Rect) {
+    match fill {
+        ShapeFill::Solid { color } => {
+            if let Some(c) = parse_color_str(color) {
+                cmds.push(DrawCmd::FillRect { rect, color: c });
+            }
+        }
+        ShapeFill::Gradient { stops, angle, .. } => {
+            paint_page_gradient(cmds, stops, *angle, rect);
+        }
+        ShapeFill::Pattern { bg, .. } => {
+            if let Some(c) = parse_color_str(bg) {
+                cmds.push(DrawCmd::FillRect { rect, color: c });
+            }
+        }
+        ShapeFill::Image { .. } => {}
+    }
+}
+
+fn paint_page_gradient(
+    cmds: &mut Vec<DrawCmd>,
+    stops: &[docx_model::GradientStop],
+    angle_deg: f64,
+    rect: Rect,
+) {
+    if stops.is_empty() {
+        return;
+    }
+    let angle = angle_deg.rem_euclid(360.0);
+    let vertical = (angle - 90.0).abs() < 45.0 || (angle - 270.0).abs() < 45.0;
+    let reverse = if vertical {
+        angle > 180.0
+    } else {
+        angle > 90.0 && angle < 270.0
+    };
+    // Word paints VML page gradients as a repeating brush with a fixed
+    // physical period, not one ramp stretched across the sheet. Axial
+    // presets use 46.08 pt; other angles use 92.28 pt. Adjacent tiles
+    // reverse so neighbouring edges meet on the same colour.
+    let axis_mod = angle.rem_euclid(90.0);
+    let axis_aligned = axis_mod < 1.0 || (90.0 - axis_mod) < 1.0;
+    let tile = if axis_aligned && stops.len() <= 4 {
+        46.08
+    } else {
+        92.28
+    };
+    let axis_len = if vertical { rect.height } else { rect.width };
+    let bands = ((axis_len / 1.5).ceil() as usize).max(1);
+    for i in 0..bands {
+        let pos = (i as f32 + 0.5) * axis_len / bands as f32;
+        let tiled = pos / tile;
+        let tile_i = tiled.floor();
+        let mut local = tiled - tile_i;
+        if reverse {
+            local = 1.0 - local;
+        }
+        if (tile_i as i32).rem_euclid(2) != 0 {
+            local = 1.0 - local;
+        }
+        let color = sample_page_stops(stops, local);
+        let band = if vertical {
+            let h = rect.height / bands as f32;
+            Rect::new(
+                rect.origin.x,
+                rect.origin.y + i as f32 * h,
+                rect.width,
+                h + 0.4,
+            )
+        } else {
+            let w = rect.width / bands as f32;
+            Rect::new(
+                rect.origin.x + i as f32 * w,
+                rect.origin.y,
+                w + 0.4,
+                rect.height,
+            )
+        };
+        cmds.push(DrawCmd::FillRect { rect: band, color });
+    }
+}
+
+fn sample_page_stops(stops: &[docx_model::GradientStop], t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0) as f64;
+    let mut ordered: Vec<&docx_model::GradientStop> = stops.iter().collect();
+    ordered.sort_by(|a, b| {
+        a.position
+            .partial_cmp(&b.position)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if t <= ordered[0].position {
+        return parse_color_str(&ordered[0].color).unwrap_or(Color::WHITE);
+    }
+    for pair in ordered.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if t <= b.position {
+            let span = (b.position - a.position).max(1e-6);
+            let u = ((t - a.position) / span) as f32;
+            let ca = parse_color_str(&a.color).unwrap_or(Color::WHITE);
+            let cb = parse_color_str(&b.color).unwrap_or(Color::WHITE);
+            return lerp_color(ca, cb, u);
+        }
+    }
+    parse_color_str(&ordered[ordered.len() - 1].color).unwrap_or(Color::WHITE)
 }
 
 fn shift_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {

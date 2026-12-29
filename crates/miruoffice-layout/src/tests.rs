@@ -1227,3 +1227,65 @@ fn uncached_formula_values_are_drawn() {
         "formula result should display, got {texts:?}"
     );
 }
+
+#[test]
+fn cross_sheet_formula_values_are_drawn_when_siblings_are_passed() {
+    let mut data = blank_sheet();
+    data.name = "Data".into();
+    data.rows.push(row_with(1, vec![number_cell(1, 1, 7.0)]));
+    let mut ws = blank_sheet();
+    ws.rows.push(row_with(
+        1,
+        vec![Cell {
+            col: 1,
+            row: 1,
+            value: CellValue::Empty,
+            style_index: None,
+            formula: Some("Data!A1+1".into()),
+            show_phonetic: false,
+        }],
+    ));
+
+    let without = layout_sheet(&ws, &ApproxMeasurer);
+    let without_texts: Vec<_> = text_runs(&without).iter().map(|r| r.text.clone()).collect();
+    assert!(
+        !without_texts.iter().any(|t| t == "8"),
+        "without sibling sheets the cross-sheet result must stay unresolved, got {without_texts:?}"
+    );
+
+    let (with, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: None,
+            shared_strings: &[],
+            other_sheets: &[&data],
+        },
+    );
+    let with_texts: Vec<_> = text_runs(&with).iter().map(|r| r.text.clone()).collect();
+    assert!(
+        with_texts.iter().any(|t| t == "8"),
+        "sibling sheets should resolve Data!A1+1 to 8, got {with_texts:?}"
+    );
+}
+
+#[test]
+fn corpus_conditional_formatting_criteria_does_not_panic() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-031-conditional-formatting-criteria.xlsx",
+    );
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read corpus");
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes).expect("workbook");
+    let name = workbook
+        .sheets
+        .first()
+        .map(|s| s.name.as_str())
+        .unwrap_or("Sheet1");
+    let sheet = xlsx_parser::parse_sheet_model_native(&bytes, 0, name).expect("sheet");
+    let list = layout_sheet(&sheet, &ApproxMeasurer);
+    assert!(!list.pages.is_empty());
+    assert!(!list.pages[0].commands.is_empty());
+}

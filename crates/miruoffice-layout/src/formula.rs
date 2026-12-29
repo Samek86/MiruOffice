@@ -1832,9 +1832,17 @@ fn parse_a1(cref: &str) -> Option<(u32, u32)> {
     if i == col_start {
         return None;
     }
+    if i - col_start > 3 {
+        return None;
+    }
     let mut col = 0u32;
     for b in &bytes[col_start..i] {
-        col = col * 26 + u32::from(b.to_ascii_uppercase() - b'A' + 1);
+        col = col
+            .checked_mul(26)?
+            .checked_add(u32::from(b.to_ascii_uppercase() - b'A' + 1))?;
+    }
+    if col > 16_384 {
+        return None;
     }
     if i < bytes.len() && bytes[i] == b'$' {
         i += 1;

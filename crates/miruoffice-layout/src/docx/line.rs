@@ -179,6 +179,7 @@ pub(crate) struct AnchorDraw {
     pub chart_cmds: Option<Vec<DrawCmd>>,
     pub y_from_para: bool,
     pub y_from_margin: bool,
+    pub y_from_page: bool,
     pub wrap_mode: Option<String>,
     pub dist_left: f32,
     pub dist_right: f32,
@@ -207,6 +208,7 @@ pub(crate) struct ParaLayoutCtx<'a> {
     pub line_origin_y: f32,
     pub margin_top: f32,
     pub margin_left: f32,
+    pub page_height: f32,
 }
 
 pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) -> LaidParagraph {
@@ -462,16 +464,28 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                 } else {
                     img.anchor_x_pt as f32
                 };
-                let y_from_margin = img
-                    .anchor_y_relative_from
-                    .as_deref()
-                    .is_some_and(|s| s == "margin" || s == "topMargin")
-                    || (!img.anchor_y_from_para && ctx.margin_top > 0.0 && img.anchor_y_pt > 0.0);
+                let y_from_page = img.anchor_y_relative_from.as_deref() == Some("page");
+                let y_from_margin = !y_from_page
+                    && (img
+                        .anchor_y_relative_from
+                        .as_deref()
+                        .is_some_and(|s| s == "margin" || s == "topMargin")
+                        || (!img.anchor_y_from_para
+                            && ctx.margin_top > 0.0
+                            && img.anchor_y_pt > 0.0));
+                let height = img.height_pt as f32;
+                let y = aligned_anchor_y(
+                    img.anchor_y_pt as f32,
+                    height,
+                    ctx.page_height,
+                    img.anchor_y_align.as_deref(),
+                    y_from_page,
+                );
                 out.push(AnchorDraw {
                     x,
-                    y: img.anchor_y_pt as f32,
+                    y,
                     width: img.width_pt as f32,
-                    height: img.height_pt as f32,
+                    height,
                     image: Some(img.image_path.clone()),
                     fill: None,
                     stroke: None,
@@ -481,6 +495,7 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     chart_cmds: None,
                     y_from_para: img.anchor_y_from_para,
                     y_from_margin,
+                    y_from_page,
                     wrap_mode: img.wrap_mode.clone(),
                     dist_left: img.dist_left as f32,
                     dist_right: img.dist_right as f32,
@@ -503,9 +518,17 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     miruoffice_core::Rect::new(0.0, 0.0, width, height),
                     ctx.measurer,
                 );
+                let y_from_page = chart.anchor_y_relative_from.as_deref() == Some("page");
+                let y = aligned_anchor_y(
+                    chart.anchor_y_pt as f32,
+                    height,
+                    ctx.page_height,
+                    chart.anchor_y_align.as_deref(),
+                    y_from_page,
+                );
                 out.push(AnchorDraw {
                     x,
-                    y: chart.anchor_y_pt as f32,
+                    y,
                     width,
                     height,
                     image: None,
@@ -516,10 +539,12 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text_style: None,
                     chart_cmds: Some(cmds),
                     y_from_para: chart.anchor_y_from_para,
-                    y_from_margin: chart
-                        .anchor_y_relative_from
-                        .as_deref()
-                        .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    y_from_margin: !y_from_page
+                        && chart
+                            .anchor_y_relative_from
+                            .as_deref()
+                            .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    y_from_page,
                     wrap_mode: chart.wrap_mode.clone(),
                     dist_left: chart.dist_left as f32,
                     dist_right: chart.dist_right as f32,
@@ -539,11 +564,20 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     .map(|b| b.text.as_str())
                     .collect::<Vec<_>>()
                     .join("\n");
+                let y_from_page = shape.anchor_y_relative_from.as_deref() == Some("page");
+                let height = shape.height_pt as f32;
+                let y = aligned_anchor_y(
+                    shape.anchor_y_pt as f32,
+                    height,
+                    ctx.page_height,
+                    shape.anchor_y_align.as_deref(),
+                    y_from_page,
+                );
                 out.push(AnchorDraw {
                     x,
-                    y: shape.anchor_y_pt as f32,
+                    y,
                     width: shape.width_pt as f32,
-                    height: shape.height_pt as f32,
+                    height,
                     image: None,
                     fill: shape_fill(shape.fill.as_ref()),
                     stroke: shape
@@ -555,10 +589,12 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text_style: Some(default_style(p)),
                     chart_cmds: None,
                     y_from_para: shape.anchor_y_from_para,
-                    y_from_margin: shape
-                        .anchor_y_relative_from
-                        .as_deref()
-                        .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    y_from_margin: !y_from_page
+                        && shape
+                            .anchor_y_relative_from
+                            .as_deref()
+                            .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    y_from_page,
                     wrap_mode: shape.wrap_mode.clone(),
                     dist_left: shape.dist_left as f32,
                     dist_right: shape.dist_right as f32,
@@ -853,10 +889,30 @@ pub(crate) fn resolve_anchor_y(a: &AnchorDraw, para_top: f32, margin_top: f32) -
         para_top + a.y
     } else if a.y_from_margin {
         margin_top + a.y
+    } else if a.y_from_page {
+        a.y
     } else if a.y.abs() < 0.01 {
         para_top
     } else {
         a.y
+    }
+}
+
+fn aligned_anchor_y(
+    y: f32,
+    height: f32,
+    page_height: f32,
+    align: Option<&str>,
+    y_from_page: bool,
+) -> f32 {
+    if !y_from_page {
+        return y;
+    }
+    match align {
+        Some("top") => 0.0,
+        Some("center") => ((page_height - height) * 0.5).max(0.0),
+        Some("bottom") => (page_height - height).max(0.0),
+        _ => y,
     }
 }
 

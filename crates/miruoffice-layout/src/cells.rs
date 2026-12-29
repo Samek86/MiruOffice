@@ -867,11 +867,16 @@ fn parse_a1(cref: &str) -> Option<(u32, u32)> {
     let mut i = 0;
     let bytes = cref.as_bytes();
     while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        col = col * 26 + u32::from(bytes[i].to_ascii_uppercase() - b'A' + 1);
+        if i >= 3 {
+            return None;
+        }
+        col = col
+            .checked_mul(26)?
+            .checked_add(u32::from(bytes[i].to_ascii_uppercase() - b'A' + 1))?;
         i += 1;
     }
     let row: u32 = cref[i..].parse().ok()?;
-    if col == 0 || row == 0 {
+    if col == 0 || col > 16_384 || row == 0 {
         None
     } else {
         Some((row, col))
