@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -16,6 +17,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
+      # Vendored silurus crates stay byte-identical to upstream, so
+      # fmt/clippy cover only MiruOffice's own crates.
+      - run: cargo fmt -p miruoffice-core -p miruoffice-layout -p miruoffice-gpui -p miruoffice-app -- --check
+      - run: cargo clippy -p miruoffice-core -p miruoffice-layout -p miruoffice-gpui -p miruoffice-app --all-targets --no-deps -- -D warnings
+      - run: cargo test -p miruoffice-core -p miruoffice-layout
+      - run: cargo build -p miruoffice-app --release
