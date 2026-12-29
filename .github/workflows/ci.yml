@@ -17,6 +17,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # gpui-pre-platform needs Wayland/X11/fontconfig headers on Ubuntu CI.
+      - name: Install Linux GPUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxkbcommon-x11-dev \
+            libfreetype-dev
       # Vendored silurus crates stay byte-identical to upstream, so
       # fmt/clippy cover only MiruOffice's own crates.
       - run: cargo fmt -p miruoffice-core -p miruoffice-layout -p miruoffice-gpui -p miruoffice-app -- --check

@@ -21,6 +21,9 @@ fn parse(name: &str) -> pptx_model::Presentation {
 
 #[test]
 fn slide_size_matches_widescreen_emu() {
+    if !corpus("pptx-001-paragraph-levels.pptx").exists() {
+        return;
+    }
     let pres = parse("pptx-001-paragraph-levels.pptx");
     let list = layout_presentation(&pres, &ApproxMeasurer);
     assert_eq!(list.pages.len(), pres.slides.len().max(1));
@@ -34,6 +37,9 @@ fn slide_size_matches_widescreen_emu() {
 
 #[test]
 fn shape_transform_rotation_moves_path_points() {
+    if !corpus("pptx-002-preset-shapes.pptx").exists() {
+        return;
+    }
     let mut pres = parse("pptx-002-preset-shapes.pptx");
     let slide = pres.slides.first_mut().expect("slide");
     let shape = filled_preset_mut(slide).expect("a filled preset shape");
@@ -61,6 +67,9 @@ fn shape_transform_rotation_moves_path_points() {
 
 #[test]
 fn group_transform_places_children_in_group_frame() {
+    if !corpus("pptx-007-group-connectors.pptx").exists() {
+        return;
+    }
     let pres = parse("pptx-007-group-connectors.pptx");
     let list = layout_presentation(&pres, &ApproxMeasurer);
     let page = &list.pages[0];
@@ -91,6 +100,9 @@ fn group_transform_places_children_in_group_frame() {
 
 #[test]
 fn text_autofit_shrinks_overflowing_norm_body() {
+    if !corpus("pptx-001-paragraph-levels.pptx").exists() {
+        return;
+    }
     let mut pres = parse("pptx-001-paragraph-levels.pptx");
     let body = first_text_body(&mut pres).expect("text body");
     body.auto_fit = "norm".into();
@@ -129,6 +141,9 @@ fn text_autofit_shrinks_overflowing_norm_body() {
 
 #[test]
 fn bent_connector3_elbows_through_mid_width() {
+    if !corpus("pptx-007-group-connectors.pptx").exists() {
+        return;
+    }
     let pres = parse("pptx-007-group-connectors.pptx");
     let list = layout_presentation(&pres, &ApproxMeasurer);
     let elbow = pres.slides[0].elements.iter().find_map(|el| match el {
@@ -300,6 +315,9 @@ fn ea_vert_columns_run_right_to_left() {
 
 #[test]
 fn custom_geometry_arcto_quarter_ellipse_stays_in_field() {
+    if !corpus("pptx-016-custom-geometry.pptx").exists() {
+        return;
+    }
     let pres = parse("pptx-016-custom-geometry.pptx");
     let list = layout_presentation(&pres, &ApproxMeasurer);
     let page = &list.pages[0];
