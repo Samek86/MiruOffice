@@ -36,6 +36,7 @@ const DEFAULT_FONT: &str = "Calibri";
 const DEFAULT_SIZE: f32 = 18.0;
 const DEFAULT_LINE: f32 = 1.0;
 const GRADIENT_BANDS: usize = 24;
+const MAX_GRADIENT_BANDS: usize = 240;
 
 /// Lay out every slide of `p` as one display-list page.
 pub fn layout_presentation(p: &Presentation, m: &dyn TextMeasurer) -> DisplayList {
@@ -320,15 +321,17 @@ fn paint_shape_path(
     if do_stroke {
         if let Some(stroke) = stroke {
             let width = stroke_width_pt(stroke);
-            if width > 0.0
-                && let Some(color) = parse_color_str(&stroke.color)
-            {
-                cmds.push(DrawCmd::StrokePath {
-                    segs: segs.to_vec(),
-                    color,
-                    width,
-                    dash: dash_pattern(stroke, width),
-                });
+            if width > 0.0 {
+                if let Some(Fill::Gradient { stops, angle, .. }) = stroke.fill.as_ref() {
+                    paint_gradient_stroke(cmds, segs, stops, *angle, width);
+                } else if let Some(color) = parse_color_str(&stroke.color) {
+                    cmds.push(DrawCmd::StrokePath {
+                        segs: segs.to_vec(),
+                        color,
+                        width,
+                        dash: dash_pattern(stroke, width),
+                    });
+                }
             }
         } else if !do_fill {
             cmds.push(DrawCmd::StrokePath {
@@ -361,12 +364,24 @@ fn paint_fill(cmds: &mut Vec<DrawCmd>, fill: &Fill, rect: Rect, clip_path: Optio
             angle,
             grad_type,
             path,
+            scaled,
+            fill_to_rect,
             ..
         } => {
-            if grad_type == "radial" {
-                paint_radial_approx(cmds, stops, rect, path.as_deref() == Some("circle"));
+            if grad_type == "radial"
+                || path.as_deref() == Some("circle")
+                || path.as_deref() == Some("shape")
+            {
+                paint_radial_approx(
+                    cmds,
+                    stops,
+                    rect,
+                    path.as_deref() == Some("circle"),
+                    fill_to_rect.as_ref(),
+                    clip_path,
+                );
             } else {
-                paint_gradient_approx(cmds, stops, *angle, rect);
+                paint_gradient_approx(cmds, stops, *angle, rect, scaled.unwrap_or(true), clip_path);
             }
         }
         Fill::Pattern { fg, bg, preset } => {
@@ -381,48 +396,125 @@ fn paint_fill(cmds: &mut Vec<DrawCmd>, fill: &Fill, rect: Rect, clip_path: Optio
     }
 }
 
-/// Approximate a linear gradient with axis-aligned colour bands.
-/// Ported idea from the silurus canvas gradient paint: sample stops along
-/// the authored angle. MIT, already noticed.
+/// Approximate a linear gradient with many thin bands or scanline rows so
+/// the ramp looks continuous. Axis-aligned fills use one band per ~0.75 pt;
+/// diagonal fills paint scanlines subdivided along x. MIT silurus idea.
 fn paint_gradient_approx(
     cmds: &mut Vec<DrawCmd>,
     stops: &[pptx_model::GradStop],
     angle_deg: f64,
     rect: Rect,
+    scaled: bool,
+    clip_path: Option<&[PathSeg]>,
 ) {
-    if stops.is_empty() {
+    if stops.is_empty() || rect.width <= 0.0 || rect.height <= 0.0 {
         return;
     }
-    let angle = angle_deg.rem_euclid(360.0);
-    let vertical = (angle - 90.0).abs() < 45.0 || (angle - 270.0).abs() < 45.0;
-    let reverse = if vertical {
-        angle > 180.0
-    } else {
-        angle > 90.0 && angle < 270.0
-    };
-    for i in 0..GRADIENT_BANDS {
-        let t = (i as f32 + 0.5) / GRADIENT_BANDS as f32;
-        let sample = if reverse { 1.0 - t } else { t };
-        let color = sample_stops(stops, sample);
-        let band = if vertical {
-            let h = rect.height / GRADIENT_BANDS as f32;
-            Rect::new(
-                rect.origin.x,
-                rect.origin.y + i as f32 * h,
-                rect.width,
-                h + 0.4,
-            )
-        } else {
-            let w = rect.width / GRADIENT_BANDS as f32;
-            Rect::new(
-                rect.origin.x + i as f32 * w,
-                rect.origin.y,
-                w + 0.4,
-                rect.height,
-            )
-        };
-        cmds.push(DrawCmd::FillRect { rect: band, color });
+    let angle = effective_gradient_angle(angle_deg, rect, scaled);
+    let rad = angle.to_radians();
+    let dir_x = rad.cos() as f32;
+    let dir_y = rad.sin() as f32;
+    let corners = [
+        (rect.origin.x, rect.origin.y),
+        (rect.right(), rect.origin.y),
+        (rect.origin.x, rect.bottom()),
+        (rect.right(), rect.bottom()),
+    ];
+    let mut min_p = f32::INFINITY;
+    let mut max_p = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let p = x * dir_x + y * dir_y;
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
     }
+    let span = (max_p - min_p).max(1e-3);
+    let axis_aligned = dir_x.abs() < 0.02 || dir_y.abs() < 0.02;
+    if axis_aligned && dir_y.abs() < 0.02 {
+        let bands = gradient_band_count(rect.width);
+        for i in 0..bands {
+            let x0 = rect.origin.x + rect.width * i as f32 / bands as f32;
+            let x1 = rect.origin.x + rect.width * (i + 1) as f32 / bands as f32;
+            let sample_x = (x0 + x1) * 0.5;
+            let t = ((sample_x * dir_x + rect.origin.y * dir_y) - min_p) / span;
+            let color = sample_stops(stops, t);
+            cmds.push(DrawCmd::FillRect {
+                rect: Rect::new(x0, rect.origin.y, (x1 - x0) + 0.35, rect.height),
+                color,
+            });
+        }
+        return;
+    }
+    let rows = gradient_band_count(rect.height);
+    let cols = if axis_aligned {
+        1
+    } else {
+        gradient_band_count(rect.width).min(64)
+    };
+    let ellipse = clip_path.is_some_and(path_looks_like_ellipse);
+    for r in 0..rows {
+        let y0 = rect.origin.y + rect.height * r as f32 / rows as f32;
+        let y1 = rect.origin.y + rect.height * (r + 1) as f32 / rows as f32;
+        let cy = (y0 + y1) * 0.5;
+        let (mut x_left, mut x_right) = (rect.origin.x, rect.right());
+        if ellipse {
+            if let Some((xl, xr)) = ellipse_span(rect, cy) {
+                x_left = xl;
+                x_right = xr;
+            } else {
+                continue;
+            }
+        }
+        let row_w = (x_right - x_left).max(0.0);
+        if row_w <= 0.0 {
+            continue;
+        }
+        for c in 0..cols {
+            let x0 = x_left + row_w * c as f32 / cols as f32;
+            let x1 = x_left + row_w * (c + 1) as f32 / cols as f32;
+            let cx = (x0 + x1) * 0.5;
+            let t = ((cx * dir_x + cy * dir_y) - min_p) / span;
+            let color = sample_stops(stops, t);
+            cmds.push(DrawCmd::FillRect {
+                rect: Rect::new(x0, y0, (x1 - x0) + 0.35, (y1 - y0) + 0.35),
+                color,
+            });
+        }
+    }
+}
+
+fn gradient_band_count(extent: f32) -> usize {
+    ((extent / 0.75).ceil() as usize).clamp(GRADIENT_BANDS, MAX_GRADIENT_BANDS)
+}
+
+fn effective_gradient_angle(angle_deg: f64, rect: Rect, scaled: bool) -> f64 {
+    let angle = angle_deg.rem_euclid(360.0);
+    if !scaled || rect.width <= 0.0 || rect.height <= 0.0 {
+        return angle;
+    }
+    let rad = angle.to_radians();
+    let sx = rad.cos() * (rect.height as f64 / rect.width as f64);
+    let sy = rad.sin();
+    sy.atan2(sx).to_degrees().rem_euclid(360.0)
+}
+
+fn path_looks_like_ellipse(segs: &[PathSeg]) -> bool {
+    let cubics = segs
+        .iter()
+        .filter(|s| matches!(s, PathSeg::CubicTo { .. }))
+        .count();
+    cubics >= 4 && segs.len() <= 8
+}
+
+fn ellipse_span(rect: Rect, y: f32) -> Option<(f32, f32)> {
+    let cy = rect.origin.y + rect.height * 0.5;
+    let ry = (rect.height * 0.5).max(0.1);
+    let dy = (y - cy) / ry;
+    if dy.abs() > 1.0 {
+        return None;
+    }
+    let dx = (rect.width * 0.5) * (1.0 - dy * dy).max(0.0).sqrt();
+    let cx = rect.origin.x + rect.width * 0.5;
+    Some((cx - dx, cx + dx))
 }
 
 fn sample_stops(stops: &[pptx_model::GradStop], t: f32) -> Color {
@@ -452,6 +544,8 @@ fn paint_radial_approx(
     stops: &[pptx_model::GradStop],
     rect: Rect,
     circle: bool,
+    fill_to: Option<&ooxml_common::fill::FillRect>,
+    clip_path: Option<&[PathSeg]>,
 ) {
     if stops.is_empty() {
         return;
@@ -459,25 +553,79 @@ fn paint_radial_approx(
     cmds.push(DrawCmd::PushClip { rect });
     let outer = sample_stops(stops, 1.0);
     cmds.push(DrawCmd::FillRect { rect, color: outer });
-    let cx = rect.origin.x + rect.width * 0.5;
-    let cy = rect.origin.y + rect.height * 0.5;
+    let (cx, cy) = fill_to_center(rect, fill_to);
     let (rx, ry) = if circle {
         let r = 0.5 * (rect.width * rect.width + rect.height * rect.height).sqrt();
         (r, r)
     } else {
         (rect.width * 0.5, rect.height * 0.5)
     };
-    for i in (0..GRADIENT_BANDS).rev() {
-        let t = i as f32 / GRADIENT_BANDS as f32;
-        let color = sample_stops(stops, t);
-        let erx = (rx * t).max(0.4);
-        let ery = (ry * t).max(0.4);
-        cmds.push(DrawCmd::FillPath {
-            segs: ellipse_segs(cx, cy, erx, ery),
-            color,
-        });
+    let rings = gradient_band_count(rx.max(ry) * 2.0).max(48);
+    let ellipse = clip_path.is_some_and(path_looks_like_ellipse);
+    if ellipse {
+        // Scanline fill clipped to the ellipse so a path-circle gradient is
+        // not painted as a rectangle.
+        let rows = gradient_band_count(rect.height);
+        for r in 0..rows {
+            let y0 = rect.origin.y + rect.height * r as f32 / rows as f32;
+            let y1 = rect.origin.y + rect.height * (r + 1) as f32 / rows as f32;
+            let y = (y0 + y1) * 0.5;
+            let Some((xl, xr)) = ellipse_span(rect, y) else {
+                continue;
+            };
+            let cols = gradient_band_count(xr - xl).min(64);
+            let row_w = (xr - xl).max(0.0);
+            for c in 0..cols {
+                let x0 = xl + row_w * c as f32 / cols as f32;
+                let x1 = xl + row_w * (c + 1) as f32 / cols as f32;
+                let x = (x0 + x1) * 0.5;
+                let nx = (x - cx) / rx.max(0.1);
+                let ny = (y - cy) / ry.max(0.1);
+                let t = (nx * nx + ny * ny).sqrt().clamp(0.0, 1.0);
+                cmds.push(DrawCmd::FillRect {
+                    rect: Rect::new(x0, y0, (x1 - x0) + 0.3, (y1 - y0) + 0.3),
+                    color: sample_stops(stops, t),
+                });
+            }
+        }
+    } else {
+        for i in (0..rings).rev() {
+            let t = i as f32 / rings as f32;
+            let color = sample_stops(stops, t);
+            let erx = (rx * t).max(0.4);
+            let ery = (ry * t).max(0.4);
+            cmds.push(DrawCmd::FillPath {
+                segs: ellipse_segs(cx, cy, erx, ery),
+                color,
+            });
+        }
     }
     cmds.push(DrawCmd::PopClip);
+}
+
+fn fill_to_center(rect: Rect, fill_to: Option<&ooxml_common::fill::FillRect>) -> (f32, f32) {
+    let Some(ft) = fill_to else {
+        return (
+            rect.origin.x + rect.width * 0.5,
+            rect.origin.y + rect.height * 0.5,
+        );
+    };
+    // fillToRect insets are percentages of the shape box (0..100 or 0..1).
+    let norm = |v: f64| {
+        if v.abs() > 1.5 {
+            (v / 100.0) as f32
+        } else {
+            v as f32
+        }
+    };
+    let left = norm(ft.l);
+    let top = norm(ft.t);
+    let right = 1.0 - norm(ft.r);
+    let bottom = 1.0 - norm(ft.b);
+    (
+        rect.origin.x + rect.width * (left + right) * 0.5,
+        rect.origin.y + rect.height * (top + bottom) * 0.5,
+    )
 }
 
 fn ellipse_segs(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<PathSeg> {
@@ -2020,6 +2168,80 @@ fn is_line_geom(name: &str) -> bool {
             | "curvedConnector4"
             | "curvedConnector5"
     )
+}
+
+fn paint_gradient_stroke(
+    cmds: &mut Vec<DrawCmd>,
+    segs: &[PathSeg],
+    stops: &[pptx_model::GradStop],
+    angle_deg: f64,
+    width: f32,
+) {
+    let mut pts = Vec::new();
+    for seg in segs {
+        match seg {
+            PathSeg::MoveTo(p) | PathSeg::LineTo(p) => pts.push(*p),
+            PathSeg::CubicTo { to, .. } | PathSeg::QuadTo { to, .. } => pts.push(*to),
+            PathSeg::Close => {}
+        }
+    }
+    if pts.len() < 2 {
+        return;
+    }
+    let min_x = pts.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+    let max_x = pts.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+    let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+    let max_y = pts.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+    let rect = Rect::new(
+        min_x,
+        min_y,
+        (max_x - min_x).max(1.0),
+        (max_y - min_y).max(1.0),
+    );
+    let angle = effective_gradient_angle(angle_deg, rect, true);
+    let rad = angle.to_radians();
+    let dir_x = rad.cos() as f32;
+    let dir_y = rad.sin() as f32;
+    let corners = [
+        (rect.origin.x, rect.origin.y),
+        (rect.right(), rect.origin.y),
+        (rect.origin.x, rect.bottom()),
+        (rect.right(), rect.bottom()),
+    ];
+    let mut min_p = f32::INFINITY;
+    let mut max_p = f32::NEG_INFINITY;
+    for (x, y) in corners {
+        let p = x * dir_x + y * dir_y;
+        min_p = min_p.min(p);
+        max_p = max_p.max(p);
+    }
+    let span = (max_p - min_p).max(1e-3);
+    for pair in pts.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let steps = (((b.x - a.x).hypot(b.y - a.y) / 1.5).ceil() as usize).clamp(1, 80);
+        for i in 0..steps {
+            let t0 = i as f32 / steps as f32;
+            let t1 = (i + 1) as f32 / steps as f32;
+            let p0 = Point {
+                x: a.x + (b.x - a.x) * t0,
+                y: a.y + (b.y - a.y) * t0,
+            };
+            let p1 = Point {
+                x: a.x + (b.x - a.x) * t1,
+                y: a.y + (b.y - a.y) * t1,
+            };
+            let mid_x = (p0.x + p1.x) * 0.5;
+            let mid_y = (p0.y + p1.y) * 0.5;
+            let t = ((mid_x * dir_x + mid_y * dir_y) - min_p) / span;
+            cmds.push(DrawCmd::Line {
+                from: p0,
+                to: p1,
+                color: sample_stops(stops, t),
+                width,
+            });
+        }
+    }
 }
 
 fn stroke_width_pt(stroke: &Stroke) -> f32 {

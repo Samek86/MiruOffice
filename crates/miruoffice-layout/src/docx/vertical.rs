@@ -65,6 +65,9 @@ pub(crate) fn layout_vertical_document(doc: &Document, measurer: &dyn TextMeasur
             line_origin_y: content_top,
             margin_top,
             margin_left,
+            margin_right,
+            margin_bottom,
+            page_width: page_w,
             page_height: page_h,
         };
         let clusters = paragraph_clusters(p, &mut ctx);

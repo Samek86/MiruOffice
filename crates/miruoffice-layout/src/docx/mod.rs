@@ -22,10 +22,11 @@ use miruoffice_core::{Color, DisplayList, DocumentKind, DrawCmd, Page, Point, Re
 use crate::color::{lerp_color, parse_color_str};
 use crate::measure::TextMeasurer;
 use line::{
-    ParaLayoutCtx, WrapBox, layout_paragraph, paint_anchors, paint_paragraph, paragraph_height,
-    wrap_box_from_anchor,
+    ParaLayoutCtx, WrapBox, compound_band_for, layout_paragraph, paint_anchors, paint_paragraph,
+    paint_paragraph_borders, paragraph_border_pad, paragraph_height, skip_top_and_bottom,
+    skip_wraps_started_above, wrap_box_from_anchor,
 };
-use table::{LaidTable, layout_table, paint_row, table_height};
+use table::{LaidTable, layout_table, paint_row, table_height, table_width};
 
 const LETTER_W: f32 = 612.0;
 const LETTER_H: f32 = 792.0;
@@ -132,6 +133,15 @@ struct Engine<'a> {
     section_pieces: Vec<ColPiece>,
     had_column_break: bool,
     page_wraps: Vec<WrapBox>,
+    wraps_seeded: bool,
+    body_cursor: usize,
+    page_flow_top: Option<f32>,
+    float_table_pins: Vec<(usize, f32)>,
+    /// Body range `[start, table)` whose in-flow paragraphs sit below a pinned
+    /// full-width floating table, matching Word's compatibility-mode push.
+    float_displace: Option<(usize, usize)>,
+    placed_floats: Vec<usize>,
+    placing_floats: bool,
 }
 
 impl<'a> Engine<'a> {
@@ -176,6 +186,13 @@ impl<'a> Engine<'a> {
             section_pieces: Vec::new(),
             had_column_break: false,
             page_wraps: Vec::new(),
+            wraps_seeded: false,
+            body_cursor: 0,
+            page_flow_top: None,
+            float_table_pins: Vec::new(),
+            float_displace: None,
+            placed_floats: Vec::new(),
+            placing_floats: false,
         }
     }
 
@@ -201,6 +218,7 @@ impl<'a> Engine<'a> {
             self.page_count_hint = counted;
             self.column = 0;
             self.section_pieces.clear();
+            self.placed_floats.clear();
             self.layout_body();
         }
         self.layout_endnotes();
@@ -212,8 +230,27 @@ impl<'a> Engine<'a> {
         let body = self.doc.body.clone();
         let mut i = 0;
         while i < body.len() {
+            self.body_cursor = i;
+            self.seed_page_wraps();
             match &body[i] {
                 BodyElement::Paragraph(p) => {
+                    if p.frame_pr.is_some() {
+                        let mut members = vec![(**p).clone()];
+                        let mut j = i + 1;
+                        while j < body.len() {
+                            if let BodyElement::Paragraph(next) = &body[j]
+                                && next.frame_pr == p.frame_pr
+                            {
+                                members.push((**next).clone());
+                                j += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        self.flow_frame_group(&members);
+                        i = j;
+                        continue;
+                    }
                     if p.keep_next && i + 1 < body.len() {
                         let laid = self.layout_para(p);
                         let mut need = paragraph_height(&laid);
@@ -385,6 +422,7 @@ impl<'a> Engine<'a> {
 
     fn start_page(&mut self) {
         if self.page_number > 0 {
+            self.place_pending_pinned_tables();
             self.flush_footnotes();
         }
         self.page_number += 1;
@@ -400,6 +438,10 @@ impl<'a> Engine<'a> {
         let geom = &self.section.geom;
         let mut commands = page_background_cmds(self.doc, geom.width, geom.height);
         self.page_wraps.clear();
+        self.wraps_seeded = false;
+        self.page_flow_top = None;
+        self.float_table_pins.clear();
+        self.float_displace = None;
         self.pages.push(PageBuf {
             width: geom.width,
             height: geom.height,
@@ -496,6 +538,19 @@ impl<'a> Engine<'a> {
         if p.page_break_before {
             self.start_page();
         }
+        for _ in 0..3 {
+            self.seed_page_wraps();
+            // Keep the anchor line at its pre-wrap y so a paragraph-relative
+            // object stays on that line. Line layout then skips top-and-bottom
+            // boxes; skipping here as well would re-anchor the box lower.
+            self.y = skip_wraps_started_above(self.y, 12.0, &self.page_wraps);
+            self.skip_displaced_float_text();
+            if self.paragraph_wrap_hits_placed_text(p) && self.column_started() {
+                self.next_column_or_page();
+                continue;
+            }
+            break;
+        }
         let preview = self.layout_para(p);
         if preview.keep_next {
             let need = paragraph_height(&preview);
@@ -519,18 +574,20 @@ impl<'a> Engine<'a> {
             }
         }
         let laid = self.layout_para_at(p, para_top, &wraps);
+        let border_pad = self.joined_border_pad(p, &laid);
+        self.y += border_pad.0;
         let mut line_i = 0;
         let lines = laid.lines.clone();
         while line_i < lines.len() {
-            let line_h = lines[line_i].height;
+            let line_h = lines[line_i].height + lines[line_i].gap_before;
             let mut need = line_h;
             // Widow/orphan (basic): keep at least two lines together when the
             // paragraph has widow control and more than one line remains.
             if laid.widow_control && lines.len() >= 2 {
                 if line_i == 0 && lines.len() > 1 {
-                    need = line_h + lines[1].height;
+                    need = line_h + lines[1].height + lines[1].gap_before;
                 } else if line_i + 2 == lines.len() {
-                    need = line_h + lines[line_i + 1].height;
+                    need = line_h + lines[line_i + 1].height + lines[line_i + 1].gap_before;
                 }
             }
             if need > self.remaining() && self.column_started() {
@@ -544,9 +601,14 @@ impl<'a> Engine<'a> {
             let mut slice = laid.clone();
             slice.space_before = 0.0;
             slice.space_after = 0.0;
-            slice.lines = vec![lines[line_i].clone()];
+            slice.borders = None;
+            let mut line = lines[line_i].clone();
+            line.gap_before = 0.0;
+            slice.lines = vec![line];
             slice.content_left = self.content_left();
             slice.content_width = self.content_width();
+            let piece_top = self.y;
+            self.y += lines[line_i].gap_before;
             let y = self.y;
             let col = self.column;
             if let Some(page) = self.pages.last_mut() {
@@ -563,18 +625,43 @@ impl<'a> Engine<'a> {
                 let end = page.commands.len();
                 self.section_pieces.push(ColPiece {
                     col,
-                    y,
+                    y: piece_top,
                     height: line_h,
                     cmd_start: start,
                     cmd_end: end,
                 });
             }
             self.collect_notes_from_para(p);
-            self.y += line_h;
+            self.y += lines[line_i].height;
+            if self.page_flow_top.is_none() {
+                self.page_flow_top = Some(y);
+            }
             line_i += 1;
         }
+        if laid.borders.is_some() {
+            let text_h: f32 = lines.iter().map(|l| l.height).sum();
+            let text_top = self.y - text_h;
+            let (paint_top, paint_bottom, paint_between) = self.joined_border_paint(p);
+            if let Some(page) = self.pages.last_mut() {
+                paint_paragraph_borders(
+                    &laid,
+                    text_top,
+                    &mut page.commands,
+                    paint_top,
+                    paint_bottom,
+                    paint_between,
+                );
+            }
+            self.y += border_pad.1;
+        }
         for a in &laid.anchors {
-            if let Some(w) = wrap_box_from_anchor(a, para_top, self.section.geom.margin_top) {
+            if let Some(w) = wrap_box_from_anchor(a, para_top, self.section.geom.margin_top)
+                && !self.page_wraps.iter().any(|existing| {
+                    (existing.top - w.top).abs() < 0.5
+                        && (existing.bottom - w.bottom).abs() < 0.5
+                        && (existing.left - w.left).abs() < 0.5
+                })
+            {
                 self.page_wraps.push(w);
             }
         }
@@ -612,6 +699,9 @@ impl<'a> Engine<'a> {
             line_origin_y: origin_y,
             margin_top: self.section.geom.margin_top,
             margin_left: self.section.geom.margin_left,
+            margin_right: self.section.geom.margin_right,
+            margin_bottom: self.section.geom.margin_bottom,
+            page_width: self.section.geom.width,
             page_height: self.section.geom.height,
         };
         layout_paragraph(p, &mut ctx)
@@ -637,6 +727,7 @@ impl<'a> Engine<'a> {
     }
 
     fn flow_table(&mut self, t: &docx_model::DocTable) {
+        self.seed_page_wraps();
         let laid = {
             let footnote_map = self.footnote_map.clone();
             let endnote_map = self.endnote_map.clone();
@@ -659,11 +750,23 @@ impl<'a> Engine<'a> {
                 line_origin_y: self.y,
                 margin_top: self.section.geom.margin_top,
                 margin_left: self.section.geom.margin_left,
+                margin_right: self.section.geom.margin_right,
+                margin_bottom: self.section.geom.margin_bottom,
+                page_width: self.section.geom.width,
                 page_height: self.section.geom.height,
             };
             layout_table(t, &mut ctx, self.content_left())
         };
-        self.place_table(&laid, t);
+        if t.tblp_pr.is_some() {
+            if self.placed_floats.contains(&self.body_cursor) {
+                return;
+            }
+            self.place_floating_table(&laid, t);
+            self.placed_floats.push(self.body_cursor);
+        } else {
+            self.avoid_wraps_for_block(table_width(&laid));
+            self.place_table(&laid, t);
+        }
         self.collect_notes_from_table(t);
     }
 
@@ -793,6 +896,9 @@ impl<'a> Engine<'a> {
                             line_origin_y: y,
                             margin_top: self.section.geom.margin_top,
                             margin_left: self.section.geom.margin_left,
+                            margin_right: self.section.geom.margin_right,
+                            margin_bottom: self.section.geom.margin_bottom,
+                            page_width: self.section.geom.width,
                             page_height: self.section.geom.height,
                         };
                         layout_table(t, &mut ctx, self.content_left())
@@ -869,9 +975,11 @@ impl<'a> Engine<'a> {
             return;
         }
         let pieces = self.section_pieces.clone();
-        let total: f32 = pieces.iter().map(|p| p.height).sum();
-        let target = (total / n as f32).max(pieces.iter().map(|p| p.height).fold(0.0, f32::max));
         let geoms: Vec<(f32, f32, f32)> = (0..n).map(|i| self.column_geom(i)).collect();
+        // Fill each column down to the page bottom. Equal-height balancing
+        // of a short final section would pull the next paragraph into the
+        // second column (docx-043 D stays in the first column).
+        let bottom = self.section.geom.content_bottom() - self.footnote_reserve();
         let Some(page) = self.pages.last_mut() else {
             return;
         };
@@ -879,7 +987,7 @@ impl<'a> Engine<'a> {
         let mut y = self.col_top;
         let mut max_y = self.col_top;
         for piece in &pieces {
-            if col + 1 < n && y > self.col_top && y + piece.height > self.col_top + target + 0.5 {
+            if col + 1 < n && y > self.col_top && y + piece.height > bottom {
                 col += 1;
                 y = self.col_top;
             }
@@ -928,6 +1036,701 @@ impl<'a> Engine<'a> {
                 width: 0.6,
             });
         }
+    }
+
+    fn skip_displaced_float_text(&mut self) {
+        let Some((start, table)) = self.float_displace else {
+            return;
+        };
+        if self.body_cursor < start || self.body_cursor >= table {
+            return;
+        }
+        if let Some((_, pin)) = self.float_table_pins.iter().find(|(idx, _)| *idx == table) {
+            let bottom = self
+                .page_wraps
+                .iter()
+                .filter(|w| w.top_and_bottom && (w.top - *pin).abs() < 1.0)
+                .map(|w| w.bottom)
+                .fold(*pin, f32::max);
+            if self.y < bottom {
+                self.y = bottom;
+            }
+        }
+    }
+
+    fn neighbor_paragraph(&self, delta: isize) -> Option<&docx_model::DocParagraph> {
+        let idx = self.body_cursor as isize + delta;
+        if idx < 0 {
+            return None;
+        }
+        match self.doc.body.get(idx as usize) {
+            Some(BodyElement::Paragraph(p)) if p.frame_pr.is_none() => Some(p),
+            _ => None,
+        }
+    }
+
+    fn borders_join(a: &docx_model::DocParagraph, b: &docx_model::DocParagraph) -> bool {
+        match (a.borders.as_ref(), b.borders.as_ref()) {
+            (Some(left), Some(right)) => {
+                left.between.is_some()
+                    && right.between.is_some()
+                    && left.top.as_ref().map(|e| (&e.style, e.width))
+                        == right.top.as_ref().map(|e| (&e.style, e.width))
+                    && left.bottom.as_ref().map(|e| (&e.style, e.width))
+                        == right.bottom.as_ref().map(|e| (&e.style, e.width))
+            }
+            _ => false,
+        }
+    }
+
+    fn joined_border_pad(
+        &self,
+        p: &docx_model::DocParagraph,
+        laid: &line::LaidParagraph,
+    ) -> (f32, f32) {
+        let mut pad = paragraph_border_pad(laid);
+        if p.borders.is_none() {
+            return pad;
+        }
+        if self
+            .neighbor_paragraph(-1)
+            .is_some_and(|prev| Self::borders_join(prev, p))
+        {
+            pad.0 = 0.0;
+        }
+        if self
+            .neighbor_paragraph(1)
+            .is_some_and(|next| Self::borders_join(p, next))
+            && let Some(between) = p.borders.as_ref().and_then(|b| b.between.as_ref())
+        {
+            pad.1 = compound_band_for(between) + between.space as f32;
+        }
+        pad
+    }
+
+    fn joined_border_paint(&self, p: &docx_model::DocParagraph) -> (bool, bool, bool) {
+        let join_prev = self
+            .neighbor_paragraph(-1)
+            .is_some_and(|prev| Self::borders_join(prev, p));
+        let join_next = self
+            .neighbor_paragraph(1)
+            .is_some_and(|next| Self::borders_join(p, next));
+        (!join_prev, !join_next, join_next)
+    }
+
+    fn paragraph_wrap_hits_placed_text(&mut self, p: &docx_model::DocParagraph) -> bool {
+        let Some(flow_top) = self.page_flow_top else {
+            return false;
+        };
+        let preview = self.layout_para_at(p, self.y, &[]);
+        preview.anchors.iter().any(|a| {
+            wrap_box_from_anchor(a, self.y, self.section.geom.margin_top).is_some_and(|w| {
+                w.top_and_bottom
+                    && w.top < self.y - 1.0
+                    && w.bottom > flow_top + 1.0
+                    && w.top < self.y
+            })
+        })
+    }
+
+    fn seed_page_wraps(&mut self) {
+        if self.wraps_seeded {
+            return;
+        }
+        self.wraps_seeded = true;
+        let page_bottom = self.section.geom.content_bottom();
+        let margin_top = self.section.geom.margin_top;
+        let start_y = self.y;
+        for _pass in 0..6 {
+            let before = self.page_wraps.clone();
+            self.page_wraps.clear();
+            let body = self.doc.body.clone();
+            // Re-place tables whose vertical position was pinned on an earlier
+            // pass so paragraphs that sit under a full-width float can skip it.
+            for (offset, item) in body.iter().skip(self.body_cursor).enumerate() {
+                if matches!(item, BodyElement::Table(t) if t.tblp_pr.is_some())
+                    && self
+                        .float_table_pins
+                        .iter()
+                        .any(|(idx, _)| *idx == self.body_cursor + offset)
+                {
+                    self.seed_floating_table(offset, &body, start_y, page_bottom);
+                }
+            }
+            let mut y = start_y;
+            for (offset, item) in body.iter().skip(self.body_cursor).enumerate() {
+                match item {
+                    BodyElement::Paragraph(p) => {
+                        y = skip_top_and_bottom(y, 12.0, &self.page_wraps);
+                        if y > page_bottom {
+                            break;
+                        }
+                        // Word keeps the table at the place found after the
+                        // preceding story text, then moves the short run that
+                        // would sit under a full-width float to below it.
+                        if p.frame_pr.is_none()
+                            && let Some((table_off, height)) =
+                                self.upcoming_full_width_float(offset, &body)
+                            && self.intervening_in_flow_count(offset, table_off, &body) <= 2
+                            && self.intervening_in_flow_height(offset, table_off, &body) + 1.0
+                                < height
+                        {
+                            if self.float_displace.is_none() {
+                                self.float_displace =
+                                    Some((self.body_cursor + offset, self.body_cursor + table_off));
+                            }
+                            self.seed_floating_table(table_off, &body, y, page_bottom);
+                            y = skip_top_and_bottom(y, 12.0, &self.page_wraps);
+                        }
+                        if let Some(frame) = p.frame_pr.as_deref()
+                            && matches!(frame.v_anchor.as_str(), "page" | "margin")
+                        {
+                            let laid = self.layout_para_in(
+                                p,
+                                self.content_left(),
+                                frame.w.unwrap_or(self.content_width() as f64) as f32,
+                                y,
+                                &[],
+                            );
+                            let h = frame_height(frame, paragraph_height(&laid));
+                            let w = frame_width(frame, self.content_width());
+                            let (x, fy) = self.frame_origin(frame, w, h, y);
+                            self.page_wraps.push(frame_wrap_box(
+                                frame,
+                                x,
+                                fy,
+                                w,
+                                h,
+                                self.content_left(),
+                                self.content_width(),
+                            ));
+                        }
+                        let para_top = y;
+                        let wraps = self.page_wraps.clone();
+                        let laid = self.layout_para_at(p, para_top, &wraps);
+                        for a in &laid.anchors {
+                            if a.wrap_mode.as_deref() == Some("topAndBottom")
+                                && let Some(w) = wrap_box_from_anchor(a, para_top, margin_top)
+                                && w.top < page_bottom + 24.0
+                            {
+                                self.page_wraps.push(w);
+                                if !self.seed_owner_fits(offset, start_y, page_bottom) {
+                                    self.page_wraps.pop();
+                                }
+                            }
+                        }
+                        let wraps = self.page_wraps.clone();
+                        let laid = self.layout_para_at(p, para_top, &wraps);
+                        y = para_top + paragraph_height(&laid);
+                        if y > page_bottom {
+                            break;
+                        }
+                    }
+                    BodyElement::Table(t) => {
+                        if t.tblp_pr.is_some() {
+                            self.seed_floating_table(offset, &body, y, page_bottom);
+                            if let Some(wrap) = self.page_wraps.last()
+                                && wrap.top_and_bottom
+                            {
+                                y = y.max(wrap.bottom);
+                            }
+                            continue;
+                        }
+                        y += 24.0;
+                        if y > page_bottom {
+                            break;
+                        }
+                    }
+                    BodyElement::PageBreak { .. }
+                    | BodyElement::SectionBreak { .. }
+                    | BodyElement::ColumnBreak { .. } => break,
+                }
+            }
+            if wraps_match(&before, &self.page_wraps) {
+                break;
+            }
+        }
+    }
+
+    fn seed_owner_fits(&mut self, owner_offset: usize, start_y: f32, page_bottom: f32) -> bool {
+        let body = self.doc.body.clone();
+        let mut y = start_y;
+        for (offset, item) in body.iter().skip(self.body_cursor).enumerate() {
+            y = skip_wraps_started_above(y, 12.0, &self.page_wraps);
+            y = skip_top_and_bottom(y, 12.0, &self.page_wraps);
+            if y > page_bottom {
+                return false;
+            }
+            if offset == owner_offset {
+                return true;
+            }
+            match item {
+                BodyElement::Paragraph(p) => {
+                    let wraps = self.page_wraps.clone();
+                    let laid = self.layout_para_at(p, y, &wraps);
+                    y += paragraph_height(&laid);
+                }
+                BodyElement::Table(t) if t.tblp_pr.is_none() => y += 24.0,
+                BodyElement::PageBreak { .. }
+                | BodyElement::SectionBreak { .. }
+                | BodyElement::ColumnBreak { .. } => return false,
+                _ => {}
+            }
+            if y > page_bottom {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn upcoming_full_width_float(
+        &mut self,
+        from_offset: usize,
+        body: &[BodyElement],
+    ) -> Option<(usize, f32)> {
+        for (offset, item) in body
+            .iter()
+            .skip(self.body_cursor)
+            .enumerate()
+            .skip(from_offset)
+        {
+            match item {
+                BodyElement::Table(t) if t.tblp_pr.is_some() => {
+                    let laid = self.layout_table_now(t);
+                    let width = table_width(&laid);
+                    let pr = t.tblp_pr.as_ref()?;
+                    let x = self.floating_table_x(pr, width);
+                    let content_right = self.content_left() + self.content_width();
+                    let left_space = (x - self.content_left()).max(0.0);
+                    let right_space = (content_right - (x + width)).max(0.0);
+                    if left_space.max(right_space) < 36.0 {
+                        return Some((offset, table_height(&laid)));
+                    }
+                    return None;
+                }
+                BodyElement::PageBreak { .. }
+                | BodyElement::SectionBreak { .. }
+                | BodyElement::ColumnBreak { .. } => return None,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn intervening_in_flow_count(
+        &self,
+        from_offset: usize,
+        table_offset: usize,
+        body: &[BodyElement],
+    ) -> usize {
+        body.iter()
+            .skip(self.body_cursor)
+            .skip(from_offset)
+            .take(table_offset.saturating_sub(from_offset))
+            .filter(|item| matches!(item, BodyElement::Paragraph(p) if p.frame_pr.is_none()))
+            .count()
+    }
+
+    fn intervening_in_flow_height(
+        &mut self,
+        from_offset: usize,
+        table_offset: usize,
+        body: &[BodyElement],
+    ) -> f32 {
+        let mut h = 0.0;
+        for item in body
+            .iter()
+            .skip(self.body_cursor)
+            .skip(from_offset)
+            .take(table_offset.saturating_sub(from_offset))
+        {
+            if let BodyElement::Paragraph(p) = item
+                && p.frame_pr.is_none()
+            {
+                let laid = self.layout_para(p);
+                h += paragraph_height(&laid).max(12.0);
+            }
+        }
+        h
+    }
+
+    fn seed_floating_table(
+        &mut self,
+        offset: usize,
+        body: &[BodyElement],
+        y: f32,
+        page_bottom: f32,
+    ) {
+        let Some(BodyElement::Table(t)) = body.get(self.body_cursor + offset) else {
+            return;
+        };
+        let Some(pr) = t.tblp_pr.as_ref() else {
+            return;
+        };
+        let body_index = self.body_cursor + offset;
+        if self.page_wraps.iter().any(|w| {
+            self.float_table_pins
+                .iter()
+                .any(|(_, pin)| (w.top - *pin).abs() < 0.5)
+        }) && self
+            .float_table_pins
+            .iter()
+            .any(|(idx, _)| *idx == body_index)
+        {
+            return;
+        }
+        let laid = self.layout_table_now(t);
+        let height = table_height(&laid);
+        let width = table_width(&laid);
+        let top = if let Some((_, pin)) = self
+            .float_table_pins
+            .iter()
+            .find(|(idx, _)| *idx == body_index)
+        {
+            *pin
+        } else if pr.vert_anchor == "text" || pr.vert_anchor.is_empty() {
+            y + pr.tblp_y as f32
+        } else {
+            self.floating_table_y(pr)
+        };
+        if top > page_bottom {
+            return;
+        }
+        let x = self.floating_table_x(pr, width);
+        let content_right = self.content_left() + self.content_width();
+        let left_space = (x - self.content_left()).max(0.0);
+        let right_space = (content_right - (x + width)).max(0.0);
+        let wrap = WrapBox {
+            left: x - pr.left_from_text as f32,
+            top: top - pr.top_from_text as f32,
+            right: x + width + pr.right_from_text as f32,
+            bottom: top + height + pr.bottom_from_text as f32,
+            top_and_bottom: left_space.max(right_space) < 36.0,
+        };
+        if self.page_wraps.iter().any(|existing| {
+            (existing.top - wrap.top).abs() < 0.5 && (existing.bottom - wrap.bottom).abs() < 0.5
+        }) {
+            return;
+        }
+        self.page_wraps.push(wrap);
+        if let Some(pin) = self
+            .float_table_pins
+            .iter_mut()
+            .find(|(idx, _)| *idx == body_index)
+        {
+            pin.1 = top;
+        } else {
+            self.float_table_pins.push((body_index, top));
+        }
+    }
+
+    fn layout_table_now(&mut self, t: &docx_model::DocTable) -> LaidTable {
+        let footnote_map = self.footnote_map.clone();
+        let endnote_map = self.endnote_map.clone();
+        let mut seq = |kind: &str, id: &str| -> String {
+            if kind == "endnote" {
+                endnote_map.get(id).copied().unwrap_or(1).to_string()
+            } else {
+                footnote_map.get(id).copied().unwrap_or(1).to_string()
+            }
+        };
+        let mut ctx = ParaLayoutCtx {
+            measurer: self.measurer,
+            content_left: self.content_left(),
+            content_width: self.content_width(),
+            default_tab: self.default_tab,
+            page_number: self.display_number.max(1) as u32,
+            page_count: self.page_count_hint,
+            footnote_seq: &mut seq,
+            wrap_boxes: &[],
+            line_origin_y: self.y,
+            margin_top: self.section.geom.margin_top,
+            margin_left: self.section.geom.margin_left,
+            margin_right: self.section.geom.margin_right,
+            margin_bottom: self.section.geom.margin_bottom,
+            page_width: self.section.geom.width,
+            page_height: self.section.geom.height,
+        };
+        layout_table(t, &mut ctx, self.content_left())
+    }
+
+    fn avoid_wraps_for_block(&mut self, block_w: f32) {
+        for _ in 0..8 {
+            let mut moved = false;
+            let content_left = self.content_left();
+            let content_right = content_left + self.content_width();
+            for w in &self.page_wraps {
+                if self.y >= w.bottom || self.y + 4.0 <= w.top {
+                    continue;
+                }
+                let left_space = (w.left - content_left).max(0.0);
+                let right_space = (content_right - w.right).max(0.0);
+                let beside = left_space.max(right_space);
+                if w.top_and_bottom || beside + 1.0 < block_w {
+                    self.y = w.bottom;
+                    moved = true;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    fn flow_frame_group(&mut self, members: &[docx_model::DocParagraph]) {
+        let Some(first) = members.first() else {
+            return;
+        };
+        let Some(frame) = first.frame_pr.as_deref() else {
+            return;
+        };
+        self.seed_page_wraps();
+        let frame_w = frame_width(frame, self.content_width());
+        let mut laid_members = Vec::new();
+        let mut content_h = 0.0;
+        for p in members {
+            let laid = self.layout_para_in(p, 0.0, frame_w, 0.0, &[]);
+            content_h += paragraph_height(&laid);
+            laid_members.push(laid);
+        }
+        let frame_h = frame_height(frame, content_h);
+        let (x, mut y) = self.frame_origin(frame, frame_w, frame_h, self.y);
+        if matches!(frame.v_anchor.as_str(), "" | "text")
+            && y + frame_h > self.section.geom.content_bottom()
+            && self.column_started()
+        {
+            self.next_column_or_page();
+            y = self.y + frame.y.unwrap_or(0.0) as f32;
+        }
+        if let Some(page) = self.pages.last_mut() {
+            let mut cy = y;
+            for laid in &laid_members {
+                let mut shifted = laid.clone();
+                shifted.content_left = x;
+                shifted.content_width = frame_w;
+                paint_paragraph(&shifted, cy, &mut page.commands);
+                cy += paragraph_height(laid);
+            }
+        }
+        let wrap = frame_wrap_box(
+            frame,
+            x,
+            y,
+            frame_w,
+            frame_h,
+            self.content_left(),
+            self.content_width(),
+        );
+        self.page_wraps.push(wrap);
+        if wrap.top_and_bottom || matches!(frame.v_anchor.as_str(), "" | "text") {
+            if wrap.top_and_bottom {
+                self.y = self.y.max(wrap.bottom);
+            }
+        }
+        for p in members {
+            self.collect_notes_from_para(p);
+        }
+    }
+
+    fn frame_origin(
+        &self,
+        frame: &docx_model::FramePr,
+        width: f32,
+        height: f32,
+        text_y: f32,
+    ) -> (f32, f32) {
+        let geom = &self.section.geom;
+        let (band_left, band_width) = match frame.h_anchor.as_str() {
+            "page" => (0.0, geom.width),
+            "text" => (self.content_left(), self.content_width()),
+            _ => (geom.margin_left, geom.content_width()),
+        };
+        let x = if let Some(align) = frame.x_align.as_deref() {
+            match align {
+                "center" => band_left + ((band_width - width) * 0.5).max(0.0),
+                "right" | "outside" => band_left + (band_width - width).max(0.0),
+                _ => band_left,
+            }
+        } else {
+            band_left + frame.x.unwrap_or(0.0) as f32
+        };
+        let y = if matches!(frame.v_anchor.as_str(), "text" | "") {
+            text_y + frame.y.unwrap_or(0.0) as f32
+        } else if let Some(align) = frame.y_align.as_deref() {
+            match align {
+                "center" => ((geom.height - height) * 0.5).max(0.0),
+                "bottom" | "outside" => (geom.height - height - geom.margin_bottom).max(0.0),
+                _ => {
+                    if frame.v_anchor == "margin" {
+                        geom.margin_top
+                    } else {
+                        0.0
+                    }
+                }
+            }
+        } else if frame.v_anchor == "margin" {
+            geom.margin_top + frame.y.unwrap_or(0.0) as f32
+        } else {
+            frame.y.unwrap_or(0.0) as f32
+        };
+        (x, y)
+    }
+
+    fn place_pending_pinned_tables(&mut self) {
+        if self.placing_floats || self.float_table_pins.is_empty() {
+            return;
+        }
+        self.placing_floats = true;
+        let pending = self.float_table_pins.clone();
+        let saved = self.body_cursor;
+        let body = self.doc.body.clone();
+        for (idx, _) in pending {
+            if self.placed_floats.contains(&idx) {
+                continue;
+            }
+            let Some(BodyElement::Table(t)) = body.get(idx) else {
+                continue;
+            };
+            if t.tblp_pr.is_none() {
+                continue;
+            }
+            self.body_cursor = idx;
+            let laid = self.layout_table_now(t);
+            self.place_floating_table(&laid, t);
+            self.placed_floats.push(idx);
+        }
+        self.body_cursor = saved;
+        self.placing_floats = false;
+    }
+
+    fn place_floating_table(&mut self, laid: &LaidTable, src: &docx_model::DocTable) {
+        let Some(pr) = src.tblp_pr.as_ref() else {
+            self.place_table(laid, src);
+            return;
+        };
+        let mut placed = laid.clone();
+        let width = table_width(&placed);
+        placed.x = self.floating_table_x(pr, width);
+        let mut y = self
+            .float_table_pins
+            .iter()
+            .find(|(idx, _)| *idx == self.body_cursor)
+            .map(|(_, pin)| *pin)
+            .unwrap_or_else(|| self.floating_table_y(pr));
+        let wrap_top = y;
+        for i in 0..placed.rows.len() {
+            let row_h = placed.rows[i].height;
+            if y + row_h > self.section.geom.content_bottom() && self.column_started() {
+                self.next_column_or_page();
+                y = self.section.geom.margin_top;
+            }
+            if let Some(page) = self.pages.last_mut() {
+                paint_row(&placed, i, y, &mut page.commands);
+            }
+            y += row_h;
+        }
+        let content_right = self.content_left() + self.content_width();
+        let left_space = (placed.x - self.content_left()).max(0.0);
+        let right_space = (content_right - (placed.x + width)).max(0.0);
+        let wrap = WrapBox {
+            left: placed.x - pr.left_from_text as f32,
+            top: wrap_top - pr.top_from_text as f32,
+            right: placed.x + width + pr.right_from_text as f32,
+            bottom: y + pr.bottom_from_text as f32,
+            top_and_bottom: left_space.max(right_space) < 36.0,
+        };
+        self.page_wraps.push(wrap);
+        if wrap.top_and_bottom {
+            self.y = self.y.max(wrap.bottom);
+        }
+    }
+
+    fn floating_table_x(&self, pr: &docx_model::TblpPr, width: f32) -> f32 {
+        let geom = &self.section.geom;
+        let (band_left, band_width) = if !pr.horz_specified {
+            (self.content_left(), self.content_width())
+        } else {
+            match pr.horz_anchor.as_str() {
+                "page" => (0.0, geom.width),
+                "text" => (self.content_left(), self.content_width()),
+                _ => (geom.margin_left, geom.content_width()),
+            }
+        };
+        if let Some(spec) = pr.tblp_x_spec.as_deref() {
+            match spec {
+                "center" => band_left + ((band_width - width) * 0.5).max(0.0),
+                "right" | "outside" => band_left + (band_width - width).max(0.0),
+                _ => band_left,
+            }
+        } else {
+            band_left + pr.tblp_x as f32
+        }
+    }
+
+    fn floating_table_y(&self, pr: &docx_model::TblpPr) -> f32 {
+        if pr.vert_anchor == "text" || pr.tblp_y_spec.is_none() && pr.vert_anchor.is_empty() {
+            return self.y + pr.tblp_y as f32;
+        }
+        if let Some(spec) = pr.tblp_y_spec.as_deref()
+            && pr.vert_anchor != "text"
+        {
+            let geom = &self.section.geom;
+            return match spec {
+                "center" => ((geom.height - 24.0) * 0.5).max(0.0),
+                "bottom" => geom.content_bottom() - 24.0,
+                _ => {
+                    if pr.vert_anchor == "margin" {
+                        geom.margin_top
+                    } else {
+                        0.0
+                    }
+                }
+            };
+        }
+        if pr.vert_anchor == "margin" {
+            self.section.geom.margin_top + pr.tblp_y as f32
+        } else if pr.vert_anchor == "page" {
+            pr.tblp_y as f32
+        } else {
+            self.y + pr.tblp_y as f32
+        }
+    }
+
+    fn layout_para_in(
+        &mut self,
+        p: &docx_model::DocParagraph,
+        content_left: f32,
+        content_width: f32,
+        origin_y: f32,
+        wraps: &[WrapBox],
+    ) -> line::LaidParagraph {
+        let footnote_map = self.footnote_map.clone();
+        let endnote_map = self.endnote_map.clone();
+        let mut seq = |kind: &str, id: &str| -> String {
+            if kind == "endnote" {
+                endnote_map.get(id).copied().unwrap_or(1).to_string()
+            } else {
+                footnote_map.get(id).copied().unwrap_or(1).to_string()
+            }
+        };
+        let mut ctx = ParaLayoutCtx {
+            measurer: self.measurer,
+            content_left,
+            content_width,
+            default_tab: self.default_tab,
+            page_number: self.display_number.max(1) as u32,
+            page_count: self.page_count_hint,
+            footnote_seq: &mut seq,
+            wrap_boxes: wraps,
+            line_origin_y: origin_y,
+            margin_top: self.section.geom.margin_top,
+            margin_left: self.section.geom.margin_left,
+            margin_right: self.section.geom.margin_right,
+            margin_bottom: self.section.geom.margin_bottom,
+            page_width: self.section.geom.width,
+            page_height: self.section.geom.height,
+        };
+        layout_paragraph(p, &mut ctx)
     }
 
     fn layout_endnotes(&mut self) {
@@ -1104,6 +1907,16 @@ fn shift_cmd(cmd: &mut DrawCmd, dx: f32, dy: f32) {
     crate::chart::offset_cmds(std::slice::from_mut(cmd), dx, dy);
 }
 
+fn wraps_match(a: &[WrapBox], b: &[WrapBox]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(left, right)| {
+            (left.top - right.top).abs() < 0.5
+                && (left.bottom - right.bottom).abs() < 0.5
+                && (left.left - right.left).abs() < 0.5
+                && left.top_and_bottom == right.top_and_bottom
+        })
+}
+
 fn upcoming_section_start(body: &[BodyElement], current: usize, doc: &Document) -> String {
     for item in body.iter().skip(current + 1) {
         if let BodyElement::SectionBreak { kind, .. } = item {
@@ -1123,6 +1936,61 @@ fn pick_hf(set: &HeadersFooters, first: bool, even: bool) -> Option<&HeaderFoote
         set.even.as_ref()
     } else {
         set.default.as_ref()
+    }
+}
+
+fn frame_width(frame: &docx_model::FramePr, fallback: f32) -> f32 {
+    frame
+        .w
+        .filter(|w| *w > 1.0)
+        .map(|w| w as f32)
+        .unwrap_or(fallback)
+        .max(12.0)
+}
+
+fn frame_height(frame: &docx_model::FramePr, content_h: f32) -> f32 {
+    let authored = frame.h.filter(|h| *h > 1.0).map(|h| h as f32);
+    match (frame.h_rule.as_str(), authored) {
+        ("exact", Some(h)) => h,
+        ("atLeast", Some(h)) => content_h.max(h),
+        (_, Some(h)) if frame.h_rule != "auto" => content_h.max(h),
+        _ => content_h.max(12.0),
+    }
+}
+
+fn frame_wrap_box(
+    frame: &docx_model::FramePr,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    content_left: f32,
+    content_width: f32,
+) -> WrapBox {
+    let wrap = if frame.wrap.is_empty() {
+        "around"
+    } else {
+        frame.wrap.as_str()
+    };
+    let not_beside = matches!(wrap, "notBeside" | "none");
+    let h_space = frame.h_space as f32;
+    let v_space = frame.v_space as f32;
+    if not_beside {
+        WrapBox {
+            left: content_left,
+            top: y - v_space,
+            right: content_left + content_width,
+            bottom: y + h + v_space,
+            top_and_bottom: true,
+        }
+    } else {
+        WrapBox {
+            left: x - h_space,
+            top: y - v_space,
+            right: x + w + h_space,
+            bottom: y + h + v_space,
+            top_and_bottom: false,
+        }
     }
 }
 

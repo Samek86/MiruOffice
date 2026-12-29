@@ -148,6 +148,9 @@ pub(crate) struct LaidLine {
     pub ascent: f32,
     pub pieces: Vec<LaidPiece>,
     pub width: f32,
+    /// Extra vertical gap before this line so wrapTopAndBottom exclusions
+    /// push the line below the float.
+    pub gap_before: f32,
 }
 
 #[derive(Clone)]
@@ -162,6 +165,7 @@ pub(crate) struct LaidParagraph {
     pub content_left: f32,
     pub content_width: f32,
     pub anchors: Vec<AnchorDraw>,
+    pub borders: Option<docx_model::ParagraphBorders>,
 }
 
 #[derive(Clone)]
@@ -185,6 +189,7 @@ pub(crate) struct AnchorDraw {
     pub dist_right: f32,
     pub dist_top: f32,
     pub dist_bottom: f32,
+    pub layout_in_cell: bool,
 }
 
 /// Axis-aligned wrap exclusion in page coordinates.
@@ -194,6 +199,7 @@ pub(crate) struct WrapBox {
     pub top: f32,
     pub right: f32,
     pub bottom: f32,
+    pub top_and_bottom: bool,
 }
 
 pub(crate) struct ParaLayoutCtx<'a> {
@@ -208,6 +214,9 @@ pub(crate) struct ParaLayoutCtx<'a> {
     pub line_origin_y: f32,
     pub margin_top: f32,
     pub margin_left: f32,
+    pub margin_right: f32,
+    pub margin_bottom: f32,
+    pub page_width: f32,
     pub page_height: f32,
 }
 
@@ -258,6 +267,9 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
     for (i, mut line) in lines.into_iter().enumerate() {
         let first = i == 0;
         let last = i + 1 == line_count;
+        let skipped = skip_top_and_bottom(line_y, line.height, ctx.wrap_boxes);
+        line.gap_before = (skipped - line_y).max(0.0);
+        line_y = skipped;
         // Positive first-line indent shifts the first line right; a hanging
         // indent (negative) shifts it left of the continuation indent.
         let shift = if first { first_extra } else { 0.0 };
@@ -279,11 +291,14 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
     }
     if laid.is_empty() {
         let size = p.default_font_size.unwrap_or(DEFAULT_SIZE as f64) as f32;
+        let height = line_height(p, size);
+        let skipped = skip_top_and_bottom(ctx.line_origin_y, height, ctx.wrap_boxes);
         laid.push(LaidLine {
-            height: line_height(p, size),
+            height,
             ascent: size * 0.8,
             pieces: Vec::new(),
             width: 0.0,
+            gap_before: (skipped - ctx.line_origin_y).max(0.0),
         });
     }
 
@@ -301,6 +316,7 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
         content_left: ctx.content_left,
         content_width: ctx.content_width,
         anchors,
+        borders: p.borders.clone(),
     }
 }
 
@@ -455,15 +471,54 @@ fn flatten_runs(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) -> Vec<Inline> {
     out
 }
 
+fn layout_in_cell(acq: Option<&docx_model::AnchorAcquisitionWire>) -> bool {
+    acq.and_then(|a| a.behavior.layout_in_cell).unwrap_or(false)
+}
+
+fn resolve_anchor_x(
+    offset: f32,
+    width: f32,
+    align: Option<&str>,
+    from_margin: bool,
+    relative_from: Option<&str>,
+    ctx: &ParaLayoutCtx<'_>,
+) -> f32 {
+    if let Some(align) = align {
+        let (band_left, band_width) = match relative_from {
+            Some("page") => (0.0, ctx.page_width),
+            Some("column") | Some("character") => (ctx.content_left, ctx.content_width),
+            _ if from_margin || matches!(relative_from, Some("margin")) => (
+                ctx.margin_left,
+                (ctx.page_width - ctx.margin_left - ctx.margin_right).max(1.0),
+            ),
+            _ => (ctx.content_left, ctx.content_width),
+        };
+        return match align {
+            "center" => band_left + ((band_width - width) * 0.5).max(0.0),
+            "right" | "outside" => band_left + (band_width - width).max(0.0),
+            _ => band_left,
+        };
+    }
+    if from_margin {
+        ctx.margin_left + offset
+    } else {
+        offset
+    }
+}
+
 fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<AnchorDraw>) {
     for run in &p.runs {
         match run {
             DocRun::Image(img) if img.anchor => {
-                let x = if img.anchor_x_from_margin {
-                    ctx.margin_left + img.anchor_x_pt as f32
-                } else {
-                    img.anchor_x_pt as f32
-                };
+                let width = img.width_pt as f32;
+                let x = resolve_anchor_x(
+                    img.anchor_x_pt as f32,
+                    width,
+                    img.anchor_x_align.as_deref(),
+                    img.anchor_x_from_margin,
+                    img.anchor_x_relative_from.as_deref(),
+                    ctx,
+                );
                 let y_from_page = img.anchor_y_relative_from.as_deref() == Some("page");
                 let y_from_margin = !y_from_page
                     && (img
@@ -477,14 +532,15 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                 let y = aligned_anchor_y(
                     img.anchor_y_pt as f32,
                     height,
-                    ctx.page_height,
+                    ctx,
                     img.anchor_y_align.as_deref(),
                     y_from_page,
+                    y_from_margin,
                 );
                 out.push(AnchorDraw {
                     x,
                     y,
-                    width: img.width_pt as f32,
+                    width,
                     height,
                     image: Some(img.image_path.clone()),
                     fill: None,
@@ -501,16 +557,20 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     dist_right: img.dist_right as f32,
                     dist_top: img.dist_top as f32,
                     dist_bottom: img.dist_bottom as f32,
+                    layout_in_cell: layout_in_cell(img.anchor_acquisition.as_ref()),
                 });
             }
             DocRun::Chart(chart) if chart.anchor => {
-                let x = if chart.anchor_x_from_margin {
-                    ctx.content_left + chart.anchor_x_pt as f32
-                } else {
-                    chart.anchor_x_pt as f32
-                };
                 let width = chart.width_pt as f32;
                 let height = chart.height_pt as f32;
+                let x = resolve_anchor_x(
+                    chart.anchor_x_pt as f32,
+                    width,
+                    chart.anchor_x_align.as_deref(),
+                    chart.anchor_x_from_margin,
+                    chart.anchor_x_relative_from.as_deref(),
+                    ctx,
+                );
                 let mut cmds = Vec::new();
                 crate::chart::paint_chart(
                     &mut cmds,
@@ -519,12 +579,18 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     ctx.measurer,
                 );
                 let y_from_page = chart.anchor_y_relative_from.as_deref() == Some("page");
+                let y_from_margin = !y_from_page
+                    && chart
+                        .anchor_y_relative_from
+                        .as_deref()
+                        .is_some_and(|s| s == "margin" || s == "topMargin");
                 let y = aligned_anchor_y(
                     chart.anchor_y_pt as f32,
                     height,
-                    ctx.page_height,
+                    ctx,
                     chart.anchor_y_align.as_deref(),
                     y_from_page,
+                    y_from_margin,
                 );
                 out.push(AnchorDraw {
                     x,
@@ -539,25 +605,26 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text_style: None,
                     chart_cmds: Some(cmds),
                     y_from_para: chart.anchor_y_from_para,
-                    y_from_margin: !y_from_page
-                        && chart
-                            .anchor_y_relative_from
-                            .as_deref()
-                            .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    y_from_margin,
                     y_from_page,
                     wrap_mode: chart.wrap_mode.clone(),
                     dist_left: chart.dist_left as f32,
                     dist_right: chart.dist_right as f32,
                     dist_top: chart.dist_top as f32,
                     dist_bottom: chart.dist_bottom as f32,
+                    layout_in_cell: layout_in_cell(chart.anchor_acquisition.as_ref()),
                 });
             }
             DocRun::Shape(shape) if !shape.inline => {
-                let x = if shape.anchor_x_from_margin {
-                    ctx.content_left + shape.anchor_x_pt as f32
-                } else {
-                    shape.anchor_x_pt as f32
-                };
+                let width = shape.width_pt as f32;
+                let x = resolve_anchor_x(
+                    shape.anchor_x_pt as f32,
+                    width,
+                    shape.anchor_x_align.as_deref(),
+                    shape.anchor_x_from_margin,
+                    shape.anchor_x_relative_from.as_deref(),
+                    ctx,
+                );
                 let text = shape
                     .text_blocks
                     .iter()
@@ -565,18 +632,24 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     .collect::<Vec<_>>()
                     .join("\n");
                 let y_from_page = shape.anchor_y_relative_from.as_deref() == Some("page");
+                let y_from_margin = !y_from_page
+                    && shape
+                        .anchor_y_relative_from
+                        .as_deref()
+                        .is_some_and(|s| s == "margin" || s == "topMargin");
                 let height = shape.height_pt as f32;
                 let y = aligned_anchor_y(
                     shape.anchor_y_pt as f32,
                     height,
-                    ctx.page_height,
+                    ctx,
                     shape.anchor_y_align.as_deref(),
                     y_from_page,
+                    y_from_margin,
                 );
                 out.push(AnchorDraw {
                     x,
                     y,
-                    width: shape.width_pt as f32,
+                    width,
                     height,
                     image: None,
                     fill: shape_fill(shape.fill.as_ref()),
@@ -589,17 +662,14 @@ fn collect_anchors(p: &DocParagraph, ctx: &ParaLayoutCtx<'_>, out: &mut Vec<Anch
                     text_style: Some(default_style(p)),
                     chart_cmds: None,
                     y_from_para: shape.anchor_y_from_para,
-                    y_from_margin: !y_from_page
-                        && shape
-                            .anchor_y_relative_from
-                            .as_deref()
-                            .is_some_and(|s| s == "margin" || s == "topMargin"),
+                    y_from_margin,
                     y_from_page,
                     wrap_mode: shape.wrap_mode.clone(),
                     dist_left: shape.dist_left as f32,
                     dist_right: shape.dist_right as f32,
                     dist_top: shape.dist_top as f32,
                     dist_bottom: shape.dist_bottom as f32,
+                    layout_in_cell: layout_in_cell(shape.anchor_acquisition.as_ref()),
                 });
             }
             _ => {}
@@ -623,6 +693,7 @@ fn break_lines(
     let mut y = ctx.line_origin_y;
     while i < tokens.len() {
         let extra = if first { first_extra } else { 0.0 };
+        y = skip_top_and_bottom(y, DEFAULT_SIZE * 1.4, ctx.wrap_boxes);
         let (wrap_left, wrap_right) = wrap_insets(
             ctx.wrap_boxes,
             y,
@@ -844,7 +915,7 @@ fn wrap_insets(
     let mut left = 0.0_f32;
     let mut right = 0.0_f32;
     for w in wraps {
-        if line_bottom <= w.top || line_top >= w.bottom {
+        if w.top_and_bottom || line_bottom <= w.top || line_top >= w.bottom {
             continue;
         }
         let mid = (content_left + content_right) * 0.5;
@@ -881,7 +952,43 @@ pub(crate) fn wrap_box_from_anchor(
         top: y - a.dist_top,
         right: a.x + a.width + a.dist_right,
         bottom: y + a.height + a.dist_bottom,
+        top_and_bottom: mode == "topAndBottom",
     })
+}
+
+pub(crate) fn skip_top_and_bottom(y: f32, line_h: f32, wraps: &[WrapBox]) -> f32 {
+    skip_top_and_bottom_if(y, line_h, wraps, |_| true)
+}
+
+/// Skip wraps that already started above `y`. A paragraph keeps its own
+/// anchor line even when a top-and-bottom object begins on that line.
+pub(crate) fn skip_wraps_started_above(y: f32, line_h: f32, wraps: &[WrapBox]) -> f32 {
+    skip_top_and_bottom_if(y, line_h, wraps, |w| w.top < y - 0.01)
+}
+
+fn skip_top_and_bottom_if(
+    y: f32,
+    line_h: f32,
+    wraps: &[WrapBox],
+    pred: impl Fn(&WrapBox) -> bool,
+) -> f32 {
+    let mut y = y;
+    for _ in 0..8 {
+        let mut moved = false;
+        for w in wraps {
+            if !w.top_and_bottom || !pred(w) {
+                continue;
+            }
+            if y + line_h > w.top && y < w.bottom {
+                y = w.bottom;
+                moved = true;
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    y
 }
 
 pub(crate) fn resolve_anchor_y(a: &AnchorDraw, para_top: f32, margin_top: f32) -> f32 {
@@ -901,17 +1008,23 @@ pub(crate) fn resolve_anchor_y(a: &AnchorDraw, para_top: f32, margin_top: f32) -
 fn aligned_anchor_y(
     y: f32,
     height: f32,
-    page_height: f32,
+    ctx: &ParaLayoutCtx<'_>,
     align: Option<&str>,
     y_from_page: bool,
+    y_from_margin: bool,
 ) -> f32 {
-    if !y_from_page {
-        return y;
-    }
     match align {
-        Some("top") => 0.0,
-        Some("center") => ((page_height - height) * 0.5).max(0.0),
-        Some("bottom") => (page_height - height).max(0.0),
+        Some("top") if y_from_page => 0.0,
+        Some("top") if y_from_margin => ctx.margin_top,
+        Some("center") if y_from_page => ((ctx.page_height - height) * 0.5).max(0.0),
+        Some("center") if y_from_margin => {
+            ctx.margin_top
+                + ((ctx.page_height - ctx.margin_top - ctx.margin_bottom - height) * 0.5).max(0.0)
+        }
+        Some("bottom") if y_from_page => (ctx.page_height - height).max(0.0),
+        Some("bottom") if y_from_margin => {
+            (ctx.page_height - ctx.margin_bottom - height).max(ctx.margin_top)
+        }
         _ => y,
     }
 }
@@ -940,6 +1053,7 @@ fn laid_push_line(
         ascent,
         pieces,
         width,
+        gap_before: 0.0,
     });
 }
 
@@ -1219,6 +1333,8 @@ fn line_height(p: &DocParagraph, natural: f32) -> f32 {
 
 pub(crate) fn paint_paragraph(para: &LaidParagraph, origin_y: f32, cmds: &mut Vec<DrawCmd>) {
     let mut y = origin_y + para.space_before;
+    let border_pad = paragraph_border_pad(para);
+    y += border_pad.0;
     if let Some(color) = para.shading {
         let h: f32 = para.lines.iter().map(|l| l.height).sum();
         cmds.push(DrawCmd::FillRect {
@@ -1226,7 +1342,9 @@ pub(crate) fn paint_paragraph(para: &LaidParagraph, origin_y: f32, cmds: &mut Ve
             color,
         });
     }
+    paint_paragraph_borders(para, y, cmds, true, true, false);
     for line in &para.lines {
+        y += line.gap_before;
         let baseline = y + line.ascent;
         for piece in &line.pieces {
             let x = para.content_left + piece.x;
@@ -1381,14 +1499,16 @@ pub(crate) fn paint_anchors(
                 });
             }
             if let (false, Some(style)) = (a.text.is_empty(), a.text_style.as_ref()) {
-                paint_text_piece(
-                    cmds,
-                    &a.text,
-                    style,
-                    a.x + 4.0,
-                    y + style.size + 2.0,
-                    a.width,
-                );
+                for (i, line) in a.text.split('\n').enumerate() {
+                    paint_text_piece(
+                        cmds,
+                        line,
+                        style,
+                        a.x + 4.0,
+                        y + style.size + 2.0 + i as f32 * style.size * 1.15,
+                        a.width,
+                    );
+                }
             }
         }
     }
@@ -1743,5 +1863,136 @@ pub(crate) fn is_closing_punct(ch: char) -> bool {
 }
 
 pub(crate) fn paragraph_height(para: &LaidParagraph) -> f32 {
-    para.space_before + para.lines.iter().map(|l| l.height).sum::<f32>() + para.space_after
+    let pad = paragraph_border_pad(para);
+    para.space_before
+        + pad.0
+        + para
+            .lines
+            .iter()
+            .map(|l| l.height + l.gap_before)
+            .sum::<f32>()
+        + pad.1
+        + para.space_after
+}
+
+pub(crate) fn paragraph_border_pad(para: &LaidParagraph) -> (f32, f32) {
+    let Some(borders) = para.borders.as_ref() else {
+        return (0.0, 0.0);
+    };
+    let top = borders
+        .top
+        .as_ref()
+        .map(|b| compound_band(b) + b.space as f32)
+        .unwrap_or(0.0);
+    let bottom = borders
+        .bottom
+        .as_ref()
+        .map(|b| compound_band(b) + b.space as f32)
+        .unwrap_or(0.0);
+    (top, bottom)
+}
+
+fn compound_band(edge: &docx_model::ParaBorderEdge) -> f32 {
+    compound_band_for(edge)
+}
+
+pub(crate) fn compound_band_for(edge: &docx_model::ParaBorderEdge) -> f32 {
+    let w = edge.width.max(0.5) as f32;
+    match edge.style.as_str() {
+        "double" | "doubleWave" => w * 3.0,
+        "triple" => w * 5.0,
+        _ => w,
+    }
+}
+
+pub(crate) fn paint_paragraph_borders(
+    para: &LaidParagraph,
+    text_top: f32,
+    cmds: &mut Vec<DrawCmd>,
+    paint_top: bool,
+    paint_bottom: bool,
+    paint_between: bool,
+) {
+    let Some(borders) = para.borders.as_ref() else {
+        return;
+    };
+    let h: f32 = para.lines.iter().map(|l| l.height).sum();
+    let left = para.content_left;
+    let right = para.content_left + para.content_width;
+    if paint_top && let Some(edge) = borders.top.as_ref() {
+        let w = edge.width.max(0.5) as f32;
+        let inner = text_top - edge.space as f32 - w * 0.5;
+        paint_para_edge(cmds, left, inner, right, inner, edge, true, -1.0);
+    }
+    if paint_bottom && let Some(edge) = borders.bottom.as_ref() {
+        let w = edge.width.max(0.5) as f32;
+        let inner = text_top + h + edge.space as f32 + w * 0.5;
+        paint_para_edge(cmds, left, inner, right, inner, edge, true, 1.0);
+    }
+    if paint_between && let Some(edge) = borders.between.as_ref() {
+        let w = edge.width.max(0.5) as f32;
+        let inner = text_top + h + edge.space as f32 + w * 0.5;
+        paint_para_edge(cmds, left, inner, right, inner, edge, true, 1.0);
+    }
+    if let Some(edge) = borders.left.as_ref() {
+        let w = edge.width.max(0.5) as f32;
+        let inner = left - edge.space as f32 - w * 0.5;
+        paint_para_edge(
+            cmds,
+            inner,
+            text_top,
+            inner,
+            text_top + h,
+            edge,
+            false,
+            -1.0,
+        );
+    }
+    if let Some(edge) = borders.right.as_ref() {
+        let w = edge.width.max(0.5) as f32;
+        let inner = right + edge.space as f32 + w * 0.5;
+        paint_para_edge(cmds, inner, text_top, inner, text_top + h, edge, false, 1.0);
+    }
+}
+
+fn paint_para_edge(
+    cmds: &mut Vec<DrawCmd>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    edge: &docx_model::ParaBorderEdge,
+    horizontal: bool,
+    outward: f32,
+) {
+    if edge.style == "nil" || edge.style == "none" {
+        return;
+    }
+    let color = parse_color(edge.color.as_deref(), Color::BLACK);
+    let width = (edge.width as f32).max(0.5);
+    let offsets: &[f32] = match edge.style.as_str() {
+        "double" | "doubleWave" => &[0.0, 2.0],
+        "triple" => &[0.0, 2.0, 4.0],
+        _ => &[0.0],
+    };
+    for offset in offsets {
+        let delta = *offset * width * outward;
+        let (dx, dy) = if horizontal {
+            (0.0, delta)
+        } else {
+            (delta, 0.0)
+        };
+        cmds.push(DrawCmd::Line {
+            from: Point {
+                x: x0 + dx,
+                y: y0 + dy,
+            },
+            to: Point {
+                x: x1 + dx,
+                y: y1 + dy,
+            },
+            color,
+            width,
+        });
+    }
 }

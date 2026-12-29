@@ -62,6 +62,10 @@ fn text_cmds(list: &miruoffice_core::DisplayList) -> Vec<(String, f32, f32)> {
         .collect()
 }
 
+fn find_text<'a>(texts: &'a [(String, f32, f32)], needle: &str) -> Option<&'a (String, f32, f32)> {
+    texts.iter().find(|t| t.0.contains(needle))
+}
+
 #[test]
 fn line_break_wraps_long_paragraph() {
     let long =
@@ -662,5 +666,213 @@ fn vml_page_gradient_repeats_down_the_page() {
     assert!(
         cyan_runs >= 4 && pale_runs >= 4,
         "Word repeats the VML page brush; cyan_runs={cyan_runs} pale_runs={pale_runs}"
+    );
+}
+
+fn corpus_docx(name: &str) -> Option<Document> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../upstream-silurus/packages/docx/public/corpus")
+        .join(name);
+    if !path.exists() {
+        return None;
+    }
+    let bytes = std::fs::read(&path).expect("read corpus");
+    Some(docx_parser::parse_docx_model_native(&bytes).expect("parse corpus"))
+}
+
+#[test]
+fn nested_table_inner_cells_stay_inside_host() {
+    let Some(doc) = corpus_docx("docx-021-table-layout.docx") else {
+        return;
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    let inners: Vec<_> = texts.iter().filter(|t| t.0 == "Inner").collect();
+    assert!(inners.len() >= 2, "nested table should paint Inner labels");
+    let host = find_text(&texts, "holds").expect("host cell");
+    assert!(
+        inners[0].1 > host.1 + 40.0,
+        "Inner should sit to the right of the host text, inner={} host={}",
+        inners[0].1,
+        host.1
+    );
+    assert!(
+        inners[1].1 > inners[0].1,
+        "second Inner cell should follow the first, got {} then {}",
+        inners[0].1,
+        inners[1].1
+    );
+}
+
+#[test]
+fn cell_spacing_separates_adjacent_cells() {
+    let Some(doc) = corpus_docx("docx-065-cell-spacing.docx") else {
+        return;
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    let cells: Vec<_> = texts
+        .iter()
+        .filter(|t| t.0 == "cell" && (t.2 - 199.5).abs() < 1.0)
+        .collect();
+    assert!(
+        cells.len() >= 2,
+        "A row should paint two cells, got {texts:?}"
+    );
+    assert!(
+        cells[1].1 - cells[0].1 > 40.0,
+        "tblCellSpacing should leave a gap between A cells, dx={}",
+        cells[1].1 - cells[0].1
+    );
+}
+
+#[test]
+fn compound_paragraph_borders_paint_double_rules() {
+    let Some(doc) = corpus_docx("docx-082-compound-borders.docx") else {
+        return;
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let lines = list.pages[0]
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::Line { .. }))
+        .count();
+    assert!(
+        lines >= 24,
+        "double/triple paragraph borders should emit many rules, got {lines}"
+    );
+    let texts = text_cmds(&list);
+    let first = texts
+        .iter()
+        .find(|t| t.0 == "first" && (t.2 - 203.0).abs() < 1.0)
+        .expect("first double paragraph");
+    let second = texts
+        .iter()
+        .find(|t| t.0 == "second" && t.2 > first.2 && t.2 < first.2 + 40.0)
+        .expect("second double paragraph");
+    assert!(
+        second.2 > first.2 + 8.0,
+        "compound border paragraphs should not overlap, y {} then {}",
+        first.2,
+        second.2
+    );
+}
+
+#[test]
+fn dump_delta2_docx_layout() {
+    if let Some(doc) = corpus_docx("docx-043-floating-placement.docx") {
+        for (i, item) in doc.body.iter().enumerate() {
+            if let BodyElement::Paragraph(p) = item {
+                for run in &p.runs {
+                    if let DocRun::Shape(s) = run {
+                        eprintln!(
+                            "043 shape i={i} y={} ypara={} yrel={:?} x={} xrel={:?} wrap={:?} h={}",
+                            s.anchor_y_pt,
+                            s.anchor_y_from_para,
+                            s.anchor_y_relative_from,
+                            s.anchor_x_pt,
+                            s.anchor_x_relative_from,
+                            s.wrap_mode,
+                            s.height_pt
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for name in [
+        "docx-049-frames-floating-table.docx",
+        "docx-062-anchor-line-cycle.docx",
+        "docx-043-floating-placement.docx",
+        "docx-082-compound-borders.docx",
+        "docx-040-border-conflicts.docx",
+    ] {
+        let Some(doc) = corpus_docx(name) else {
+            continue;
+        };
+        let list = layout_document(&doc, &ApproxMeasurer);
+        eprintln!("=== {name} pages={} ===", list.pages.len());
+        let pages_to_dump = if name.contains("062") || name.contains("049") {
+            2
+        } else {
+            1
+        };
+        for (pi, page) in list.pages.iter().enumerate().take(pages_to_dump) {
+            for c in &page.commands {
+                match c {
+                    DrawCmd::Text(t) => {
+                        eprintln!("p{} {:.1},{:.1} {}", pi + 1, t.origin.x, t.origin.y, t.text);
+                    }
+                    DrawCmd::FillRect { rect, color } => {
+                        eprintln!(
+                            "R{} {:.1},{:.1} {:.1}x{:.1} {:?}",
+                            pi + 1,
+                            rect.origin.x,
+                            rect.origin.y,
+                            rect.width,
+                            rect.height,
+                            color
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn frames_wrap_body_text_beside_left_frame() {
+    let Some(doc) = corpus_docx("docx-049-frames-floating-table.docx") else {
+        return;
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    let f1 = find_text(&texts, "F1").expect("F1");
+    let beside = texts
+        .iter()
+        .find(|t| t.0 == "Ordinary" && t.1 > 200.0)
+        .expect("wrap paragraph beside F1");
+    assert!(
+        beside.1 > f1.1 + 20.0,
+        "body text should wrap to the right of F1, f1.x={} text.x={}",
+        f1.1,
+        beside.1
+    );
+    let f3 = find_text(&texts, "F3").expect("F3");
+    let after_f3 = texts
+        .iter()
+        .find(|t| t.0 == "Ordinary" && t.2 > f3.2 + 8.0)
+        .expect("paragraph after F3");
+    assert!(
+        after_f3.2 > f3.2 + 8.0 && after_f3.1 < f3.1,
+        "notBeside should keep following text from running beside F3, f3=({}, {}) after=({}, {})",
+        f3.1,
+        f3.2,
+        after_f3.1,
+        after_f3.2
+    );
+}
+
+#[test]
+fn top_and_bottom_picture_keeps_page1_paragraphs() {
+    let Some(doc) = corpus_docx("docx-062-anchor-line-cycle.docx") else {
+        return;
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let texts = text_cmds(&list);
+    assert!(
+        texts.iter().any(|t| t.0.starts_with("P000")),
+        "P000 should stay on page 1, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t.0.starts_with("P009")),
+        "P009 should stay on page 1 below the 300 pt picture, got {texts:?}"
+    );
+    let p000 = texts.iter().find(|t| t.0.starts_with("P000")).unwrap();
+    assert!(
+        p000.2 > 300.0,
+        "P000 should sit below the 300 pt top-and-bottom picture, y={}",
+        p000.2
     );
 }

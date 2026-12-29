@@ -1289,3 +1289,102 @@ fn corpus_conditional_formatting_criteria_does_not_panic() {
     assert!(!list.pages.is_empty());
     assert!(!list.pages[0].commands.is_empty());
 }
+
+fn sheet_texts(path: &str, sheet_idx: u32) -> Vec<String> {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(path);
+    if !path.exists() {
+        return Vec::new();
+    }
+    let bytes = std::fs::read(&path).expect("read corpus");
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes).expect("workbook");
+    let name = workbook.sheets[sheet_idx as usize].name.clone();
+    let sheet = xlsx_parser::parse_sheet_model_native(&bytes, sheet_idx, &name).expect("sheet");
+    let list = layout_sheet(&sheet, &ApproxMeasurer);
+    list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::Text(t) => Some(t.text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn date_axis_xlsx_040_uses_iso_dates_not_serials() {
+    let texts = sheet_texts(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-040-dates-on-two-axis-pairs.xlsx",
+        0,
+    );
+    if texts.is_empty() {
+        return;
+    }
+    eprintln!("040 texts: {texts:?}");
+    assert!(
+        texts.iter().any(|t| t == "2024-01-01"),
+        "xlsx-040 category axis should show dates, got {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "2024-01-19"),
+        "xlsx-040 date axis should keep the 3-day major interval, got {texts:?}"
+    );
+}
+
+#[test]
+fn date_axis_xlsx_018_sheet6_dump() {
+    let texts = sheet_texts(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-018-category-labels.xlsx",
+        5,
+    );
+    eprintln!("s6 texts: {texts:?}");
+}
+
+#[test]
+fn date_axis_xlsx_018_sheet7_uses_year_ticks() {
+    let texts = sheet_texts(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-018-category-labels.xlsx",
+        6,
+    );
+    if texts.is_empty() {
+        return;
+    }
+    eprintln!("s7 texts: {texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "1/1/00" || t == "1/1/01" || t.contains("2000")),
+        "xlsx-018 sheet 7 should tick by year, got {texts:?}"
+    );
+}
+
+#[test]
+fn histogram_xlsx_018_sheet9_uses_bin_brackets() {
+    let texts = sheet_texts(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-018-category-labels.xlsx",
+        8,
+    );
+    if texts.is_empty() {
+        return;
+    }
+    assert!(
+        texts.iter().any(|t| t.starts_with("[2.6,")),
+        "xlsx-018 sheet 9 should label the first bin [lo, hi], got {texts:?}"
+    );
+}
+
+#[test]
+fn histogram_xlsx_018_sheet10_uses_formatted_bin_brackets() {
+    let texts = sheet_texts(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-018-category-labels.xlsx",
+        9,
+    );
+    if texts.is_empty() {
+        return;
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("[37.0,") && t.contains("287.0")),
+        "xlsx-018 sheet 10 should label bins with #,##0.0 edges, got {texts:?}"
+    );
+}

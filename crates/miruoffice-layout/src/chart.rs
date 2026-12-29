@@ -230,10 +230,15 @@ fn paint_cartesian(
     };
 
     let pareto = chart.chart_type == "pareto";
-    let cats = if pareto {
+    let cats = if family == Family::Histogram {
+        histogram_plan(chart).labels
+    } else if pareto {
         pareto_sorted_cats(chart)
     } else {
         categories(chart)
+            .into_iter()
+            .map(|c| format_category_label(chart, &c))
+            .collect()
     };
     let n_cat = cats.len().max(series_len(chart)).max(1);
     let horizontal = matches!(
@@ -295,9 +300,12 @@ fn paint_cartesian(
         left_labels_w = left_labels_w.min(rect.width * 0.35);
     }
 
-    let cat_rotate = !horizontal && category_crowded(measurer, &cats, &cat_font, rect.width);
+    let cat_rotate = !horizontal
+        && (uses_date_axis(chart) || category_crowded(measurer, &cats, &cat_font, rect.width));
     let bottom_h = if chart.cat_axis_hidden {
         8.0
+    } else if uses_date_axis(chart) {
+        52.0
     } else if cat_rotate {
         36.0
     } else {
@@ -397,7 +405,7 @@ fn paint_cartesian(
             );
         }
         Family::Waterfall => paint_waterfall(cmds, chart, plot, vmin, vmax, measurer),
-        Family::Histogram => paint_histogram(cmds, chart, plot, vmin, vmax),
+        Family::Histogram => paint_histogram(cmds, chart, plot, vmin, vmax, measurer),
         _ => {
             paint_bars(
                 cmds, chart, plot, vmin, vmax, family, horizontal, n_cat, measurer, false,
@@ -477,6 +485,8 @@ fn paint_bars(
     let n_series = if stacked { 1.0 } else { series.len() as f32 };
     let slot = if horizontal {
         plot.height / n_cat as f32
+    } else if uses_date_axis(chart) {
+        date_bar_slot(chart, plot, n_cat)
     } else {
         plot.width / n_cat as f32
     };
@@ -524,14 +534,23 @@ fn paint_bars(
                 );
                 Rect::new(x0.min(x1), y, (x1 - x0).abs().max(0.5), bar_w)
             } else {
-                let x = plot.origin.x
-                    + cat as f32 * slot
-                    + (slot - cluster) * 0.5
-                    + if stacked {
-                        0.0
-                    } else {
-                        si as f32 * bar_w * (1.0 - overlap)
-                    };
+                let x = if uses_date_axis(chart) {
+                    cat_center_x(chart, plot, cat, n_cat) - cluster * 0.5
+                        + if stacked {
+                            0.0
+                        } else {
+                            si as f32 * bar_w * (1.0 - overlap)
+                        }
+                } else {
+                    plot.origin.x
+                        + cat as f32 * slot
+                        + (slot - cluster) * 0.5
+                        + if stacked {
+                            0.0
+                        } else {
+                            si as f32 * bar_w * (1.0 - overlap)
+                        }
+                };
                 let y0 = map_value(base, vmin, vmax, plot.bottom(), plot.origin.y, chart, false);
                 let y1 = map_value(
                     base + val,
@@ -850,7 +869,7 @@ fn paint_lines(
                     }
                 }
             };
-            let x = plot.origin.x + (cat as f32 + 0.5) * plot.width / n_cat as f32;
+            let x = cat_center_x(chart, plot, cat, n_cat);
             let y = map_value(val, vmin, vmax, plot.bottom(), plot.origin.y, chart, false);
             pts.push(Some(Point { x, y }));
             if wants_label(chart, ser) {
@@ -906,7 +925,7 @@ fn paint_areas(
             } else {
                 (0.0, ser.values.get(cat).copied().flatten().unwrap_or(0.0))
             };
-            let x = plot.origin.x + (cat as f32 + 0.5) * plot.width / n_cat as f32;
+            let x = cat_center_x(chart, plot, cat, n_cat);
             let y_top = map_value(
                 base + val,
                 vmin,
@@ -1039,34 +1058,35 @@ fn paint_waterfall(
     }
 }
 
-fn paint_histogram(cmds: &mut Vec<DrawCmd>, chart: &ChartModel, plot: Rect, vmin: f64, vmax: f64) {
+fn paint_histogram(
+    cmds: &mut Vec<DrawCmd>,
+    chart: &ChartModel,
+    plot: Rect,
+    vmin: f64,
+    vmax: f64,
+    measurer: &dyn TextMeasurer,
+) {
     let Some(ser) = chart.series.first() else {
         return;
     };
-    let vals: Vec<f64> = ser.values.iter().copied().flatten().collect();
-    if vals.is_empty() {
+    let plan = histogram_plan(chart);
+    if plan.counts.is_empty() {
         return;
     }
-    let bins = ((vals.len() as f64).sqrt().ceil() as usize).clamp(3, 12);
-    let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let width = ((max - min) / bins as f64).max(1e-9);
-    let mut counts = vec![0.0; bins];
-    for v in vals {
-        let mut i = ((v - min) / width).floor() as usize;
-        if i >= bins {
-            i = bins - 1;
-        }
-        counts[i] += 1.0;
-    }
+    let bins = plan.counts.len();
     let slot = plot.width / bins as f32;
-    for (i, c) in counts.iter().enumerate() {
-        let x = plot.origin.x + i as f32 * slot + 1.0;
+    for (i, c) in plan.counts.iter().enumerate() {
+        let x = plot.origin.x + i as f32 * slot;
         let y = map_value(*c, vmin, vmax, plot.bottom(), plot.origin.y, chart, false);
+        let rect = Rect::new(x, y, slot.max(1.0), (plot.bottom() - y).max(0.5));
         cmds.push(DrawCmd::FillRect {
-            rect: Rect::new(x, y, (slot - 2.0).max(1.0), (plot.bottom() - y).max(0.5)),
+            rect,
             color: series_fill(chart, ser, 0, i),
         });
+        if wants_label(chart, ser) || chart.show_data_labels {
+            let text = format_plain(*c);
+            paint_data_label(cmds, measurer, chart, &text, rect, false);
+        }
     }
 }
 
@@ -1682,12 +1702,35 @@ fn paint_axes(
         return;
     }
     let cat_font = axis_font(chart, true);
+    let date_ticks = if !horizontal && uses_date_axis(chart) {
+        date_axis_ticks(chart)
+    } else {
+        Vec::new()
+    };
+    let date_axis_labels = !date_ticks.is_empty();
+    let labels: Vec<(f32, String)> = if date_axis_labels {
+        date_ticks
+            .into_iter()
+            .map(|(serial, label)| (date_serial_x(chart, plot, serial), label))
+            .collect()
+    } else {
+        let n = cats.len().max(1);
+        let skip = chart.cat_axis_tick_label_skip.unwrap_or(1).max(1) as usize;
+        cats.iter()
+            .enumerate()
+            .filter(|(i, _)| i % skip == 0)
+            .map(|(i, cat)| {
+                let x = if horizontal {
+                    0.0
+                } else {
+                    cat_center_x(chart, plot, i, n)
+                };
+                (x, cat.clone())
+            })
+            .collect()
+    };
     let n = cats.len().max(1);
-    let skip = chart.cat_axis_tick_label_skip.unwrap_or(1).max(1) as usize;
-    for (i, cat) in cats.iter().enumerate() {
-        if i % skip != 0 {
-            continue;
-        }
+    for (i, (x, cat)) in labels.iter().enumerate() {
         if horizontal {
             let y = plot.origin.y + (i as f32 + 0.5) * plot.height / n as f32;
             let tw = measurer.measure(cat, &cat_font);
@@ -1706,7 +1749,6 @@ fn paint_axes(
                 rotation_deg: 0.0,
             }));
         } else {
-            let x = plot.origin.x + (i as f32 + 0.5) * plot.width / n as f32;
             let tw = measurer.measure(cat, &cat_font);
             let authored = chart
                 .cat_axis_label_rotation
@@ -1714,16 +1756,25 @@ fn paint_axes(
                 .unwrap_or(0.0);
             let rot = if authored.abs() > 0.5 {
                 authored
+            } else if chart.chart_type == "histogram" {
+                0.0
+            } else if date_axis_labels {
+                -90.0
             } else if cat_rotate {
                 -45.0
+            } else {
+                0.0
+            };
+            let stagger = if chart.chart_type == "histogram" && i % 2 == 1 {
+                12.0
             } else {
                 0.0
             };
             cmds.push(DrawCmd::Text(TextRun {
                 text: cat.clone(),
                 origin: Point {
-                    x: if rot.abs() > 1.0 { x } else { x - tw * 0.5 },
-                    y: plot.bottom() + 12.0,
+                    x: if rot.abs() > 1.0 { *x } else { *x - tw * 0.5 },
+                    y: plot.bottom() + 12.0 + stagger,
                 },
                 font_family: cat_font.family.clone(),
                 font_size: cat_font.size,
@@ -2694,6 +2745,466 @@ fn categories(chart: &ChartModel) -> Vec<String> {
         .unwrap_or_else(|| (1..=series_len(chart)).map(|i| i.to_string()).collect())
 }
 
+fn format_looks_like_date(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    if lower.is_empty() || lower == "general" {
+        return false;
+    }
+    lower.contains('y')
+        || lower.contains('d')
+        || lower.contains("mmm")
+        || (lower.contains('m') && !lower.contains('#'))
+}
+
+fn category_serials(chart: &ChartModel) -> Option<Vec<f64>> {
+    let cats = categories(chart);
+    if cats.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(cats.len());
+    for cat in &cats {
+        let v: f64 = cat.parse().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
+fn uses_date_axis(chart: &ChartModel) -> bool {
+    if chart.chart_type == "histogram" {
+        return false;
+    }
+    if chart.cat_axis_is_date == Some(true) {
+        return category_serials(chart).is_some();
+    }
+    let Some(serials) = category_serials(chart) else {
+        return false;
+    };
+    if serials.iter().any(|s| *s < 1.0 || *s > 80_000.0) {
+        return false;
+    }
+    let date_fmt = chart
+        .cat_axis_format_code
+        .as_deref()
+        .is_some_and(format_looks_like_date);
+    date_fmt || (chart.cat_axis_auto_type == Some(true) && serials.iter().all(|s| *s >= 1_000.0))
+}
+
+fn format_category_label(chart: &ChartModel, raw: &str) -> String {
+    let Ok(v) = raw.parse::<f64>() else {
+        return raw.to_string();
+    };
+    if uses_date_axis(chart)
+        && let Some(code) = date_axis_tick_format(chart)
+    {
+        return format_number(v, &code, chart.date1904);
+    }
+    if let Some(code) = chart.cat_axis_format_code.as_deref()
+        && !code.eq_ignore_ascii_case("general")
+        && !code.is_empty()
+    {
+        return format_number(v, code, chart.date1904);
+    }
+    if uses_date_axis(chart)
+        && chart
+            .cat_axis_format_code
+            .as_deref()
+            .is_some_and(format_looks_like_date)
+    {
+        return format_number(
+            v,
+            chart.cat_axis_format_code.as_deref().unwrap_or("m/d/yyyy"),
+            chart.date1904,
+        );
+    }
+    raw.to_string()
+}
+
+fn date_base_unit(chart: &ChartModel, serials: &[f64]) -> &'static str {
+    if let Some(unit) = chart.cat_axis_base_time_unit.as_deref() {
+        return match unit {
+            "months" => "months",
+            "years" => "years",
+            _ => "days",
+        };
+    }
+    let mut days: Vec<i64> = serials.iter().map(|s| s.floor() as i64).collect();
+    days.sort_unstable();
+    days.dedup();
+    if days.len() < 2 {
+        return "days";
+    }
+    let gap = days.windows(2).map(|w| w[1] - w[0]).min().unwrap_or(1);
+    if gap >= 365 {
+        "years"
+    } else if gap >= 28 {
+        "months"
+    } else {
+        "days"
+    }
+}
+
+fn date_axis_format_code(chart: &ChartModel) -> Option<&str> {
+    if let Some(fmt) = chart.cat_axis_number_format.as_ref() {
+        let authored = fmt.authored_code.as_str();
+        if format_looks_like_date(authored)
+            && authored.to_ascii_lowercase().contains('y')
+            && authored.to_ascii_lowercase().contains("yyyy")
+        {
+            return Some(authored);
+        }
+    }
+    chart
+        .cat_axis_format_code
+        .as_deref()
+        .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("general"))
+}
+
+fn date_axis_tick_format(chart: &ChartModel) -> Option<String> {
+    let code = date_axis_format_code(chart)?;
+    let lower = code.to_ascii_lowercase();
+    // The Win PDF locale draws short-date axes as 2000/1/1 rather than 1/1/2000.
+    if lower.contains("m/d") {
+        Some("yyyy/m/d".into())
+    } else {
+        Some(code.to_string())
+    }
+}
+
+fn date_axis_bounds(chart: &ChartModel) -> Option<(f64, f64, Vec<f64>)> {
+    let serials = category_serials(chart)?;
+    let mut min = chart
+        .cat_axis_min
+        .unwrap_or_else(|| serials.iter().copied().fold(f64::INFINITY, f64::min));
+    let mut max = chart
+        .cat_axis_max
+        .unwrap_or_else(|| serials.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let unit = date_base_unit(chart, &serials);
+    if chart.cat_axis_min.is_none() {
+        if unit == "years" {
+            if let Some((year, _, _)) = excel_serial_to_ymd(min, chart.date1904) {
+                min = ymd_to_excel_serial(year, 1, 1, chart.date1904);
+            }
+        } else if unit == "months" {
+            if let Some((year, month, _)) = excel_serial_to_ymd(min, chart.date1904) {
+                min = ymd_to_excel_serial(year, month, 1, chart.date1904);
+            }
+        } else if chart.cat_axis_is_date == Some(true) {
+            min = min.floor();
+        }
+    }
+    if chart.cat_axis_max.is_none() {
+        if unit == "years" {
+            if let Some((year, month, day)) = excel_serial_to_ymd(max, chart.date1904) {
+                max = if month == 1 && day == 1 {
+                    max
+                } else {
+                    ymd_to_excel_serial(year + 1, 1, 1, chart.date1904)
+                };
+            }
+        } else if unit == "months" {
+            if let Some((year, month, day)) = excel_serial_to_ymd(max, chart.date1904) {
+                max = if day == 1 {
+                    max
+                } else {
+                    add_calendar(
+                        ymd_to_excel_serial(year, month, 1, chart.date1904),
+                        1,
+                        "months",
+                        chart.date1904,
+                    )
+                };
+            }
+        } else if chart.cat_axis_is_date == Some(true) {
+            max = max.ceil();
+        }
+    }
+    if (max - min).abs() < 1e-9 {
+        max = min + 1.0;
+    }
+    Some((min, max, serials))
+}
+
+fn date_serial_x(chart: &ChartModel, plot: Rect, serial: f64) -> f32 {
+    let Some((min, max, _)) = date_axis_bounds(chart) else {
+        return plot.origin.x;
+    };
+    let t = ((serial - min) / (max - min)).clamp(0.0, 1.0) as f32;
+    plot.origin.x + t * plot.width
+}
+
+fn cat_center_x(chart: &ChartModel, plot: Rect, cat: usize, n_cat: usize) -> f32 {
+    if uses_date_axis(chart)
+        && let Some((_, _, serials)) = date_axis_bounds(chart)
+        && let Some(serial) = serials.get(cat)
+    {
+        let coord =
+            if date_base_unit(chart, &serials) == "days" && chart.cat_axis_is_date == Some(true) {
+                serial.floor() + 0.5
+            } else {
+                *serial
+            };
+        return date_serial_x(chart, plot, coord);
+    }
+    plot.origin.x + (cat as f32 + 0.5) * plot.width / n_cat.max(1) as f32
+}
+
+fn date_bar_slot(chart: &ChartModel, plot: Rect, n_cat: usize) -> f32 {
+    let Some((min, max, serials)) = date_axis_bounds(chart) else {
+        return plot.width / n_cat.max(1) as f32;
+    };
+    let unit = match date_base_unit(chart, &serials) {
+        "years" => 365.0,
+        "months" => 30.0,
+        _ => 1.0,
+    };
+    ((unit / (max - min)) as f32 * plot.width).max(2.0)
+}
+
+fn date_axis_ticks(chart: &ChartModel) -> Vec<(f64, String)> {
+    let Some((min, max, serials)) = date_axis_bounds(chart) else {
+        return Vec::new();
+    };
+    let base = date_base_unit(chart, &serials);
+    let authored_unit = chart.cat_axis_major_time_unit.as_deref().unwrap_or(base);
+    let mut unit = match authored_unit {
+        "months" => "months",
+        "years" => "years",
+        _ => "days",
+    };
+    let mut step = chart.cat_axis_major_unit.unwrap_or(0.0);
+    // MS-OE376: date-axis major interval is at least one. Excel draws daily
+    // ticks for an authored half-day interval on a day-based axis.
+    if unit == "days" && step > 0.0 && step < 1.0 {
+        step = 1.0;
+    }
+    if step <= 0.0 {
+        let span = (max - min).max(1.0);
+        if span >= 800.0 {
+            unit = "years";
+            let years = span / 365.0;
+            step = if years <= 24.0 {
+                1.0
+            } else {
+                (years / 8.0).ceil().max(1.0)
+            };
+        } else if span >= 60.0 {
+            unit = "months";
+            step = (span / 30.0 / 8.0).ceil().max(1.0);
+        } else {
+            unit = "days";
+            step = (span / 8.0).ceil().max(1.0);
+        }
+    }
+    let format = date_axis_tick_format(chart);
+    let label_of = |serial: f64| -> String {
+        if let Some(code) = format.as_deref() {
+            format_number(serial, code, chart.date1904)
+        } else if (serial - serial.round()).abs() < 1e-6 {
+            format!("{}", serial.round() as i64)
+        } else {
+            format_plain(serial)
+        }
+    };
+    let mut ticks = Vec::new();
+    match unit {
+        "years" | "months" => {
+            let mut serial = min.floor();
+            // Align to the first of the month/year.
+            if let Some((y, m, _)) = excel_serial_to_ymd(serial, chart.date1904) {
+                serial =
+                    ymd_to_excel_serial(y, if unit == "years" { 1 } else { m }, 1, chart.date1904);
+                if serial < min - 0.5 {
+                    serial = add_calendar(serial, step as i32, unit, chart.date1904);
+                }
+            }
+            let mut guard = 0;
+            while serial <= max + 0.01 && guard < 64 {
+                if serial >= min - 0.01 {
+                    ticks.push((serial, label_of(serial)));
+                }
+                serial = add_calendar(serial, step as i32, unit, chart.date1904);
+                guard += 1;
+            }
+        }
+        _ => {
+            let mut serial = min.floor();
+            let step = step.max(1.0);
+            let mut guard = 0;
+            while serial <= max + 0.01 && guard < 64 {
+                ticks.push((serial, label_of(serial)));
+                serial += step;
+                guard += 1;
+            }
+        }
+    }
+    ticks
+}
+
+fn excel_serial_to_ymd(serial: f64, date1904: bool) -> Option<(i32, u32, u32)> {
+    if !serial.is_finite() || serial < 0.0 {
+        return None;
+    }
+    let mut days = serial.floor() as i64;
+    if date1904 {
+        days += 1_462;
+    }
+    // Serials after the fictitious 1900-02-29 already match civil dates when
+    // day 0 is 1899-12-30 (unix day = serial - 25569).
+    let unix = days - 25_569;
+    civil_from_unix(unix)
+}
+
+fn ymd_to_excel_serial(year: i32, month: u32, day: u32, date1904: bool) -> f64 {
+    let unix = unix_from_civil(year, month, day);
+    let mut serial = unix + 25_569;
+    if date1904 {
+        serial -= 1_462;
+    }
+    serial as f64
+}
+
+fn add_calendar(serial: f64, step: i32, unit: &str, date1904: bool) -> f64 {
+    let Some((mut y, mut m, d)) = excel_serial_to_ymd(serial, date1904) else {
+        return serial + step as f64;
+    };
+    if unit == "years" {
+        y += step;
+    } else {
+        let total = y * 12 + m as i32 - 1 + step;
+        y = total.div_euclid(12);
+        m = (total.rem_euclid(12) + 1) as u32;
+    }
+    let dim = days_in_month(y, m);
+    ymd_to_excel_serial(y, m, d.min(dim), date1904)
+}
+
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+fn unix_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era as i64) * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_unix(unix_days: i64) -> Option<(i32, u32, u32)> {
+    let z = unix_days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i32 + era as i32 * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    Some((year, m, d))
+}
+
+struct HistogramPlan {
+    labels: Vec<String>,
+    counts: Vec<f64>,
+}
+
+fn histogram_plan(chart: &ChartModel) -> HistogramPlan {
+    let Some(ser) = chart.series.first() else {
+        return HistogramPlan {
+            labels: Vec::new(),
+            counts: Vec::new(),
+        };
+    };
+    let vals: Vec<f64> = ser.values.iter().copied().flatten().collect();
+    if vals.is_empty() {
+        return HistogramPlan {
+            labels: Vec::new(),
+            counts: Vec::new(),
+        };
+    }
+    let min = vals.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let binning = chart.chartex_histogram_binning.as_ref();
+    let closed_right = binning
+        .and_then(|b| b.interval_closed.as_deref())
+        .unwrap_or("r")
+        == "r";
+    let width = binning
+        .and_then(|b| b.bin_size)
+        .filter(|w| *w > 0.0)
+        .unwrap_or_else(|| {
+            let bins = ((vals.len() as f64).sqrt().ceil() as usize).clamp(3, 12);
+            ((max - min) / bins as f64).max(1e-9)
+        });
+    let mut edges = vec![min];
+    let mut edge = min;
+    let mut guard = 0;
+    while edge < max - 1e-9 && guard < 64 {
+        edge += width;
+        edges.push(edge);
+        guard += 1;
+    }
+    if edges.len() < 2 {
+        edges.push(min + width);
+    }
+    let bins = edges.len() - 1;
+    let mut counts = vec![0.0; bins];
+    for v in vals {
+        let mut i = if closed_right {
+            let mut idx = 0;
+            while idx + 1 < bins && v > edges[idx + 1] {
+                idx += 1;
+            }
+            idx
+        } else {
+            (((v - min) / width).floor() as usize).min(bins - 1)
+        };
+        if i >= bins {
+            i = bins - 1;
+        }
+        counts[i] += 1.0;
+    }
+    let format = binning.and_then(|b| b.edge_format_code.as_deref());
+    let edge_label = |v: f64| -> String {
+        if let Some(code) = format {
+            format_number(v, code, chart.date1904)
+        } else if (v - v.round()).abs() < 1e-9 {
+            format!("{}", v.round() as i64)
+        } else {
+            format!("{v}")
+        }
+    };
+    let labels = (0..bins)
+        .map(|i| {
+            let left = if closed_right && i > 0 { "(" } else { "[" };
+            let right = if closed_right { "]" } else { ")" };
+            format!(
+                "{left}{}, {}{right}",
+                edge_label(edges[i]),
+                edge_label(edges[i + 1])
+            )
+        })
+        .collect();
+    HistogramPlan { labels, counts }
+}
+
 fn series_len(chart: &ChartModel) -> usize {
     chart
         .series
@@ -2781,7 +3292,7 @@ fn label_text(chart: &ChartModel, ser: &ChartSeries, cat: usize, val: f64, pct: 
     if labels.map(|l| l.show_cat_name).unwrap_or(false)
         && let Some(c) = categories(chart).get(cat)
     {
-        parts.push(c.clone());
+        parts.push(format_category_label(chart, c));
     }
     if labels.map(|l| l.show_val).unwrap_or(chart.show_data_labels) {
         let code = labels
