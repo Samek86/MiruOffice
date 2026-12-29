@@ -1522,10 +1522,8 @@ impl<'a> Engine<'a> {
             self.content_width(),
         );
         self.page_wraps.push(wrap);
-        if wrap.top_and_bottom || matches!(frame.v_anchor.as_str(), "" | "text") {
-            if wrap.top_and_bottom {
-                self.y = self.y.max(wrap.bottom);
-            }
+        if wrap.top_and_bottom {
+            self.y = self.y.max(wrap.bottom);
         }
         for p in members {
             self.collect_notes_from_para(p);

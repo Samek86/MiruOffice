@@ -3326,10 +3326,18 @@ version = "0.1.0"
 name = "miruoffice-gpui"
 version = "0.1.0"
 dependencies = [
+ "docx-model",
+ "docx-parser",
  "gpui-pre",
  "image",
+ "legacy-office-parser",
  "miruoffice-core",
  "miruoffice-layout",
+ "pptx-model",
+ "pptx-parser",
+ "serde_json",
+ "xlsx-model",
+ "xlsx-parser",
 ]
 
 [[package]]

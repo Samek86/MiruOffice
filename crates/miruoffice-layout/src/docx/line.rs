@@ -1955,6 +1955,7 @@ pub(crate) fn paint_paragraph_borders(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_para_edge(
     cmds: &mut Vec<DrawCmd>,
     x0: f32,

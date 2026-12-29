@@ -2,12 +2,43 @@
 //!
 //! # Embedding in a host (Tetra)
 //!
-//! `miruoffice-gpui` is the only crate a host needs to link for painting.
-//! Layout stays GPUI-free: the host (or `miruoffice-layout`) produces a
-//! [`miruoffice_core::DisplayList`] in page coordinates (points, origin at
-//! the top-left of the sheet, y down). Zoom is applied only at paint time.
+//! `miruoffice-gpui` is the crate a host links. Call [`open_document`] with
+//! the file bytes and name; the returned [`OfficeView`] entity detects the
+//! format, parses on a background executor, and paints Word pages, Excel
+//! sheets, or PowerPoint slides internally. Zoom, scroll, sheet tabs, and
+//! slide navigation stay inside the view.
 //!
-//! Typical host flow:
+//! ```rust,no_run
+//! use gpui::{prelude::*, Context, IntoElement, ParentElement, Render, Styled, Window, div};
+//! use miruoffice_gpui::open_document;
+//!
+//! struct Preview {
+//!     office: gpui::Entity<miruoffice_gpui::OfficeView>,
+//! }
+//!
+//! impl Preview {
+//!     fn open(bytes: Vec<u8>, name: &str, cx: &mut Context<Self>) -> Result<Self, String> {
+//!         Ok(Self {
+//!             office: open_document(bytes, name, cx)?,
+//!         })
+//!     }
+//! }
+//!
+//! impl Render for Preview {
+//!     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+//!         div().size_full().child(self.office.clone())
+//!     }
+//! }
+//! ```
+//!
+//! Disable legacy `.doc` / `.xls` / `.ppt` with
+//! `default-features = false` on this crate. The `legacy` feature is on by
+//! default.
+//!
+//! Hosts that already produce a display list can still construct
+//! [`SheetView`], [`PageView`], or [`SlideView`] directly.
+//!
+//! Typical lower-level host flow:
 //!
 //! 1. Parse the workbook and lay out the active sheet with a
 //!    [`GpuiMeasurer`] so column widths and wrapping use real font metrics
@@ -56,14 +87,18 @@
 //!   fall back to a placeholder.
 //! - **Dash:** supported through `PathBuilder::dash_array`.
 
+mod load;
 mod measure;
+mod office_view;
 mod page_view;
 mod paint;
 mod sheet_view;
 mod slide_view;
+mod styles_json;
 mod tabs;
 
 pub use measure::GpuiMeasurer;
+pub use office_view::{OfficeView, open_document};
 pub use page_view::PageView;
 pub use paint::{
     ImageTable, PaintFrame, PaintPage, decode_image, paint_display_list, paint_page, to_hsla,
