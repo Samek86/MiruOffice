@@ -3,6 +3,7 @@ name = "pptx-model"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "MIT"
 
 [features]
 # Dev-only: derive JSON Schema for the serialized model (see the
