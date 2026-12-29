@@ -3352,6 +3352,7 @@ dependencies = [
  "pptx-parser",
  "xlsx-model",
  "xlsx-parser",
+ "zip",
 ]
 
 [[package]]

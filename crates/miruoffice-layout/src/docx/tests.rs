@@ -876,3 +876,119 @@ fn top_and_bottom_picture_keeps_page1_paragraphs() {
         p000.2
     );
 }
+
+#[test]
+fn floating_table_clears_page_anchored_frame() {
+    let Some(doc) = corpus_docx("docx-049-frames-floating-table.docx") else {
+        return;
+    };
+    let list = layout_document(&doc, &ApproxMeasurer);
+    let page0: Vec<_> = list.pages[0]
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(t) => Some((t.text.clone(), t.origin.x, t.origin.y)),
+            _ => None,
+        })
+        .collect();
+    let row16 = page0
+        .iter()
+        .find(|t| t.0 == "116-0006")
+        .expect("row 16 should stay on page 1");
+    let f4 = page0
+        .iter()
+        .find(|t| t.0 == "F4" && t.1 > 100.0)
+        .expect("F4 frame text");
+    assert!(
+        row16.2 + 8.0 < f4.2,
+        "floating table row 16 should sit above the page-anchored F4 frame, row16.y={} f4.y={}",
+        row16.2,
+        f4.2
+    );
+    let after_f3 = page0
+        .iter()
+        .find(|t| t.0 == "Ordinary" && t.2 > 300.0)
+        .expect("paragraph after F3");
+    let row1 = page0.iter().find(|t| t.0 == "101-0001").expect("row 1");
+    assert!(
+        after_f3.2 + 4.0 < row1.2,
+        "F3 story should stay above the floating table, after_f3.y={} row1.y={}",
+        after_f3.2,
+        row1.2
+    );
+    assert!(
+        row1.2 < after_f3.2 + 36.0,
+        "floating table should start just after the F3 story, not below a frame-height gap, after_f3.y={} row1.y={}",
+        after_f3.2,
+        row1.2
+    );
+    assert!(
+        page0.iter().any(|t| t.0 == "B" && t.2 > 700.0),
+        "B heading should stay on page 1 under the floating table, texts={:?}",
+        page0
+            .iter()
+            .filter(|t| t.2 > 680.0)
+            .take(16)
+            .collect::<Vec<_>>()
+    );
+    let f4_fill = list.pages[0].commands.iter().find_map(|c| match c {
+        DrawCmd::FillRect { rect, color }
+            if color.g > 150 && color.b > 150 && rect.origin.y > 600.0 =>
+        {
+            Some(*rect)
+        }
+        _ => None,
+    });
+    let f4_fill = f4_fill.expect("F4 cyan frame");
+    let left = page0
+        .iter()
+        .find(|t| t.0 == "The" && (t.2 - f4.2).abs() < 16.0)
+        .expect("F4 paragraph should start on the left of the centred frame");
+    let right = page0
+        .iter()
+        .find(|t| t.0 == "anchors" && t.1 > f4_fill.origin.x + f4_fill.width - 4.0)
+        .expect("F4 paragraph should continue on the right of the centred frame");
+    assert!(
+        left.1 + 8.0 < f4_fill.origin.x,
+        "left wrap should stay left of F4, text.x={} frame.x={}",
+        left.1,
+        f4_fill.origin.x
+    );
+    assert!(
+        (left.2 - right.2).abs() < 4.0,
+        "both-sides wrap should keep left and right on the same line, left.y={} right.y={}",
+        left.2,
+        right.2
+    );
+    assert!(
+        list.pages.len() >= 2,
+        "docx-049 should continue onto page 2"
+    );
+    let page1: Vec<_> = list.pages[1]
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(t) => Some((t.text.clone(), t.origin.x, t.origin.y)),
+            _ => None,
+        })
+        .collect();
+    let c_head = page1
+        .iter()
+        .find(|t| t.0 == "C")
+        .expect("page 2 should start with the in-flow table heading");
+    assert!(
+        c_head.2 < 90.0 && !page1.iter().any(|t| t.0 == "floating"),
+        "page 2 should start with the in-flow table, C.y={} texts={:?}",
+        c_head.2,
+        page1.iter().take(12).collect::<Vec<_>>()
+    );
+    assert!(
+        page0.iter().any(|t| t.0 == "After" && t.2 > 740.0),
+        "After the floating table should stay on page 1, texts={:?}",
+        page0
+            .iter()
+            .filter(|t| t.2 > 740.0)
+            .take(12)
+            .collect::<Vec<_>>()
+    );
+}

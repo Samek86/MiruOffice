@@ -493,12 +493,77 @@ fn intersects(a: &Rect, b: &Rect) -> bool {
 }
 
 /// Decode PNG/JPEG/GIF bytes into a GPUI [`RenderImage`].
+/// WMF/EMF pictures that fail raster decode still paint extracted text.
 pub fn decode_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    let format = image::guess_format(bytes).ok()?;
-    match format {
-        image::ImageFormat::Gif => decode_gif(bytes),
-        image::ImageFormat::Png | image::ImageFormat::Jpeg => decode_static(bytes, format),
-        _ => decode_static(bytes, format).or_else(|| decode_gif(bytes)),
+    if let Ok(format) = image::guess_format(bytes) {
+        let decoded = match format {
+            image::ImageFormat::Gif => decode_gif(bytes),
+            image::ImageFormat::Png | image::ImageFormat::Jpeg => decode_static(bytes, format),
+            _ => decode_static(bytes, format).or_else(|| decode_gif(bytes)),
+        };
+        if decoded.is_some() {
+            return decoded;
+        }
+    }
+    miruoffice_layout::extract_metafile_text(bytes).map(|text| raster_metafile_text(&text))
+}
+
+fn raster_metafile_text(text: &str) -> Arc<RenderImage> {
+    let scale = 2u32;
+    let glyph_w = 6 * scale;
+    let glyph_h = 8 * scale;
+    let pad = 6 * scale;
+    let chars: Vec<char> = text.chars().take(48).collect();
+    let width = pad * 2 + glyph_w * chars.len().max(1) as u32;
+    let height = pad * 2 + glyph_h;
+    let mut img = image::RgbaImage::from_pixel(width, height, image::Rgba([255, 255, 255, 255]));
+    for (i, ch) in chars.iter().enumerate() {
+        blit_glyph(&mut img, *ch, pad + i as u32 * glyph_w, pad, scale);
+    }
+    for pixel in img.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(img)]))
+}
+
+fn blit_glyph(img: &mut image::RgbaImage, ch: char, x: u32, y: u32, scale: u32) {
+    let bits = glyph_bits(ch);
+    for row in 0..7u32 {
+        let row_bits = bits[row as usize];
+        for col in 0..5u32 {
+            if row_bits & (1 << (4 - col)) != 0 {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = x + col * scale + dx;
+                        let py = y + row * scale + dy;
+                        if px < img.width() && py < img.height() {
+                            img.put_pixel(px, py, image::Rgba([20, 20, 20, 255]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn glyph_bits(ch: char) -> [u8; 7] {
+    match ch {
+        ' ' => [0, 0, 0, 0, 0, 0, 0],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'e' => [0x00, 0x00, 0x0E, 0x1F, 0x10, 0x0E, 0x00],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        't' => [0x04, 0x04, 0x1F, 0x04, 0x04, 0x04, 0x02],
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'g' => [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E],
+        'α' => [0x00, 0x00, 0x0D, 0x12, 0x12, 0x12, 0x0D],
+        'β' => [0x0C, 0x12, 0x12, 0x1C, 0x12, 0x12, 0x1C],
+        'γ' => [0x00, 0x11, 0x11, 0x0A, 0x04, 0x04, 0x04],
+        other if other.is_ascii_alphanumeric() => [0x1F, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1F],
+        _ => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x0E, 0x00],
     }
 }
 

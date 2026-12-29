@@ -1203,6 +1203,113 @@ fn formatted_empty_neighbour_blocks_spill() {
 }
 
 #[test]
+fn overflow_narrow_column_clips_at_occupied_neighbour() {
+    let mut ws = blank_sheet();
+    ws.col_widths.insert(1, 3.0);
+    ws.col_widths.insert(2, 8.0);
+    ws.rows.push(row_with(
+        1,
+        vec![text_cell(1, 1, "見るオフィス"), number_cell(1, 2, 42.0)],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    let blocker = grid.col_left(2);
+    assert!(
+        (clip.right() - blocker).abs() < 1.0,
+        "narrow left spill must clip at occupied neighbour {blocker}, clip={clip:?}"
+    );
+    let neighbour = text_runs(&list)
+        .into_iter()
+        .find(|r| r.text.contains("42"))
+        .expect("neighbour value");
+    assert!(
+        neighbour.origin.x + 0.5 >= blocker,
+        "neighbour text must stay in its own cell, origin={}",
+        neighbour.origin.x
+    );
+}
+
+#[test]
+fn overflow_right_spill_clips_at_occupied_left_neighbour() {
+    let mut ws = blank_sheet();
+    for col in 1..=4 {
+        ws.col_widths.insert(col, 5.0);
+    }
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default()],
+        borders: vec![xlsx_model::Border::default()],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                align_h: Some("right".into()),
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let mut cell = text_cell(1, 4, "RIGHTSPILLTEXTLONG");
+    cell.style_index = Some(1);
+    ws.rows
+        .push(row_with(1, vec![text_cell(1, 2, "HOLD"), cell]));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+            other_sheets: &[],
+        },
+    );
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| (r.origin.y - grid.row_top(1)).abs() < 0.1 && r.origin.x > grid.col_left(3) - 1.0)
+        .expect("right spill clip");
+    let blocker_right = grid.col_left(2) + grid.col_width(2);
+    assert!(
+        (clip.origin.x - blocker_right).abs() < 1.0,
+        "right-aligned spill must clip at occupied left neighbour {blocker_right}, clip={clip:?}"
+    );
+}
+
+#[test]
+fn generated_overflow_sample_narrow_collision_clips() {
+    let path = PathBuf::from("/tmp/delta3/overflow.xlsx");
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read overflow sample");
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes).expect("workbook");
+    let name = workbook
+        .sheets
+        .first()
+        .map(|s| s.name.as_str())
+        .unwrap_or("Sheet1");
+    let sheet = xlsx_parser::parse_sheet_model_native(&bytes, 0, name).expect("sheet");
+    let grid = SheetGrid::build(&sheet, &ApproxMeasurer);
+    let list = layout_sheet(&sheet, &ApproxMeasurer);
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("A1 clip");
+    let blocker = grid.col_left(2);
+    assert!(
+        clip.right() <= blocker + 1.0,
+        "generated sample A1 must not spill over B1, clip={clip:?} blocker={blocker}"
+    );
+}
+
+#[test]
 fn uncached_formula_values_are_drawn() {
     let mut ws = blank_sheet();
     ws.rows.push(row_with(
@@ -1288,6 +1395,35 @@ fn corpus_conditional_formatting_criteria_does_not_panic() {
     let list = layout_sheet(&sheet, &ApproxMeasurer);
     assert!(!list.pages.is_empty());
     assert!(!list.pages[0].commands.is_empty());
+}
+
+#[test]
+fn corpus_conditional_formatting_criteria_evaluates_countifs() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../upstream-silurus/packages/xlsx/public/corpus/xlsx-031-conditional-formatting-criteria.xlsx",
+    );
+    if !path.exists() {
+        return;
+    }
+    let bytes = std::fs::read(&path).expect("read corpus");
+    let workbook = xlsx_parser::parse_workbook_model_native(&bytes).expect("workbook");
+    let name = workbook
+        .sheets
+        .first()
+        .map(|s| s.name.as_str())
+        .unwrap_or("Sheet1");
+    let sheet = xlsx_parser::parse_sheet_model_native(&bytes, 0, name).expect("sheet");
+    let grid = SheetGrid::build(&sheet, &ApproxMeasurer);
+    let paints = crate::cf::evaluate_cf(&sheet, &grid, &[], &[]);
+    let highlighted = paints
+        .keys()
+        .filter(|(row, col)| *row >= 7 && *col >= 5)
+        .count();
+    assert!(
+        highlighted >= 6,
+        "COUNTIFS/SUMIFS/MAXIFS/IFS/OR/COUNTIF rules should highlight cells, got {highlighted} keys={:?}",
+        paints.keys().collect::<Vec<_>>()
+    );
 }
 
 fn sheet_texts(path: &str, sheet_idx: u32) -> Vec<String> {

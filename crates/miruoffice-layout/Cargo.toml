@@ -18,6 +18,7 @@ ooxml-common = { path = "../ooxml-common" }
 xlsx-parser = { path = "../xlsx-parser" }
 docx-parser = { path = "../docx-parser" }
 pptx-parser = { path = "../pptx-parser" }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [lints]
 workspace = true

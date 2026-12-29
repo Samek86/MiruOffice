@@ -543,7 +543,9 @@ impl<'a> Engine<'a> {
             // Keep the anchor line at its pre-wrap y so a paragraph-relative
             // object stays on that line. Line layout then skips top-and-bottom
             // boxes; skipping here as well would re-anchor the box lower.
-            self.y = skip_wraps_started_above(self.y, 12.0, &self.page_wraps);
+            self.sync_displace_float_pin();
+            let wraps = self.active_wraps();
+            self.y = skip_wraps_started_above(self.y, 12.0, &wraps);
             self.skip_displaced_float_text();
             if self.paragraph_wrap_hits_placed_text(p) && self.column_started() {
                 self.next_column_or_page();
@@ -565,7 +567,7 @@ impl<'a> Engine<'a> {
             self.y += preview.space_before;
         }
         let para_top = self.y;
-        let mut wraps = self.page_wraps.clone();
+        let mut wraps = self.active_wraps();
         // Collect this paragraph's anchors first so its own float shortens lines.
         let preview_anchors = preview.anchors.clone();
         for a in &preview_anchors {
@@ -590,7 +592,15 @@ impl<'a> Engine<'a> {
                     need = line_h + lines[line_i + 1].height + lines[line_i + 1].gap_before;
                 }
             }
-            if need > self.remaining() && self.column_started() {
+            // A last line whose top is still inside the content box may sit a
+            // few points into the bottom margin. Word keeps "After the floating
+            // table." on page 1 of docx-049 that way; requiring the full line
+            // box shoved that line onto page 2.
+            let overflow = need - self.remaining();
+            if overflow > 0.0
+                && self.column_started()
+                && !(overflow <= 4.0 && self.y + 0.5 < self.section.geom.content_bottom())
+            {
                 if laid.keep_lines && line_i > 0 {
                     self.next_column_or_page();
                     line_i = 0;
@@ -1058,6 +1068,68 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Wraps that the current body item should honour. Preceding story text
+    /// stays above a later full-width float; the seeded table box must not
+    /// shove that story below the table.
+    fn active_wraps(&self) -> Vec<WrapBox> {
+        let Some((start, table)) = self.float_displace else {
+            return self.page_wraps.clone();
+        };
+        if self.body_cursor >= start {
+            return self.page_wraps.clone();
+        }
+        let Some(pin) = self
+            .float_table_pins
+            .iter()
+            .find(|(idx, _)| *idx == table)
+            .map(|(_, pin)| *pin)
+        else {
+            return self.page_wraps.clone();
+        };
+        self.page_wraps
+            .iter()
+            .copied()
+            .filter(|w| !(w.top_and_bottom && (w.top - pin).abs() < 1.0))
+            .collect()
+    }
+
+    /// Pin the float at the flow y reached after the preceding story, which
+    /// can sit lower than the seed estimate once real line metrics are used.
+    fn sync_displace_float_pin(&mut self) {
+        let Some((start, table)) = self.float_displace else {
+            return;
+        };
+        if self.body_cursor != start {
+            return;
+        }
+        let y = self.y;
+        let Some(old) = self
+            .float_table_pins
+            .iter()
+            .find(|(idx, _)| *idx == table)
+            .map(|(_, pin)| *pin)
+        else {
+            return;
+        };
+        if (old - y).abs() < 0.5 || y > old + 48.0 {
+            return;
+        }
+        if let Some((_, pin)) = self
+            .float_table_pins
+            .iter_mut()
+            .find(|(idx, _)| *idx == table)
+        {
+            *pin = y;
+        }
+        for w in &mut self.page_wraps {
+            if w.top_and_bottom && (w.top - old).abs() < 1.0 {
+                let h = w.bottom - w.top;
+                w.top = y;
+                w.bottom = y + h;
+            }
+        }
+    }
+
     fn neighbor_paragraph(&self, delta: isize) -> Option<&docx_model::DocParagraph> {
         let idx = self.body_cursor as isize + delta;
         if idx < 0 {
@@ -1153,6 +1225,7 @@ impl<'a> Engine<'a> {
                         .float_table_pins
                         .iter()
                         .any(|(idx, _)| *idx == self.body_cursor + offset)
+                    && !self.placed_floats.contains(&(self.body_cursor + offset))
                 {
                     self.seed_floating_table(offset, &body, start_y, page_bottom);
                 }
@@ -1171,39 +1244,51 @@ impl<'a> Engine<'a> {
                         if p.frame_pr.is_none()
                             && let Some((table_off, height)) =
                                 self.upcoming_full_width_float(offset, &body)
-                            && self.intervening_in_flow_count(offset, table_off, &body) <= 2
-                            && self.intervening_in_flow_height(offset, table_off, &body) + 1.0
-                                < height
                         {
-                            if self.float_displace.is_none() {
-                                self.float_displace =
-                                    Some((self.body_cursor + offset, self.body_cursor + table_off));
+                            let count = self.intervening_in_flow_count(offset, table_off, &body);
+                            let ih = self.intervening_in_flow_height(offset, table_off, &body);
+                            if count <= 2 && ih + 1.0 < height {
+                                if self.float_displace.is_none() {
+                                    self.float_displace = Some((
+                                        self.body_cursor + offset,
+                                        self.body_cursor + table_off,
+                                    ));
+                                }
+                                self.seed_floating_table(table_off, &body, y, page_bottom);
+                                y = skip_top_and_bottom(y, 12.0, &self.page_wraps);
                             }
-                            self.seed_floating_table(table_off, &body, y, page_bottom);
-                            y = skip_top_and_bottom(y, 12.0, &self.page_wraps);
                         }
-                        if let Some(frame) = p.frame_pr.as_deref()
-                            && matches!(frame.v_anchor.as_str(), "page" | "margin")
-                        {
-                            let laid = self.layout_para_in(
-                                p,
-                                self.content_left(),
-                                frame.w.unwrap_or(self.content_width() as f64) as f32,
-                                y,
-                                &[],
-                            );
+                        if let Some(frame) = p.frame_pr.as_deref() {
+                            // Frames are out of flow. Counting their height here
+                            // pins a following floating table too low and lets
+                            // table rows run through a page-anchored frame.
+                            let frame_w = frame_width(frame, self.content_width());
+                            let laid = self.layout_para_in(p, 0.0, frame_w, 0.0, &[]);
                             let h = frame_height(frame, paragraph_height(&laid));
-                            let w = frame_width(frame, self.content_width());
-                            let (x, fy) = self.frame_origin(frame, w, h, y);
-                            self.page_wraps.push(frame_wrap_box(
+                            let (x, fy) = self.frame_origin(frame, frame_w, h, y);
+                            let wrap = frame_wrap_box(
                                 frame,
                                 x,
                                 fy,
-                                w,
+                                frame_w,
                                 h,
                                 self.content_left(),
                                 self.content_width(),
-                            ));
+                            );
+                            if !self.page_wraps.iter().any(|existing| {
+                                (existing.top - wrap.top).abs() < 0.5
+                                    && (existing.bottom - wrap.bottom).abs() < 0.5
+                                    && (existing.left - wrap.left).abs() < 0.5
+                            }) {
+                                self.page_wraps.push(wrap);
+                            }
+                            if wrap.top_and_bottom {
+                                y = y.max(wrap.bottom);
+                            }
+                            if y > page_bottom {
+                                break;
+                            }
+                            continue;
                         }
                         let para_top = y;
                         let wraps = self.page_wraps.clone();
@@ -1228,6 +1313,9 @@ impl<'a> Engine<'a> {
                     }
                     BodyElement::Table(t) => {
                         if t.tblp_pr.is_some() {
+                            if self.placed_floats.contains(&(self.body_cursor + offset)) {
+                                continue;
+                            }
                             self.seed_floating_table(offset, &body, y, page_bottom);
                             if let Some(wrap) = self.page_wraps.last()
                                 && wrap.top_and_bottom
@@ -1503,6 +1591,14 @@ impl<'a> Engine<'a> {
             y = self.y + frame.y.unwrap_or(0.0) as f32;
         }
         if let Some(page) = self.pages.last_mut() {
+            if frame.h_rule == "exact"
+                && let Some(color) = laid_members.first().and_then(|laid| laid.shading)
+            {
+                page.commands.push(DrawCmd::FillRect {
+                    rect: Rect::new(x, y, frame_w, frame_h),
+                    color,
+                });
+            }
             let mut cy = y;
             for laid in &laid_members {
                 let mut shifted = laid.clone();

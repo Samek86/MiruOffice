@@ -309,7 +309,10 @@ impl<'a> Engine<'a> {
         row: u32,
         col: u32,
     ) -> FormulaValue {
-        let fname = name.to_ascii_uppercase();
+        let mut fname = name.to_ascii_uppercase();
+        if let Some(rest) = fname.strip_prefix("_XLFN.") {
+            fname = rest.to_string();
+        }
         match fname.as_str() {
             "TRUE" => FormulaValue::Bool(true),
             "FALSE" => FormulaValue::Bool(false),
@@ -330,6 +333,10 @@ impl<'a> Engine<'a> {
                 self.fn_agg(&fname, args, sheet, row, col)
             }
             "COUNTIF" | "SUMIF" | "AVERAGEIF" => self.fn_ifs(&fname, args, sheet, row, col),
+            "COUNTIFS" | "SUMIFS" | "AVERAGEIFS" | "MAXIFS" | "MINIFS" => {
+                self.fn_ifs_multi(&fname, args, sheet, row, col)
+            }
+            "IFS" => self.fn_ifs_chain(args, sheet, row, col),
             "VLOOKUP" => self.fn_vlookup(args, sheet, row, col, false),
             "HLOOKUP" => self.fn_vlookup(args, sheet, row, col, true),
             "INDEX" => self.fn_index(args, sheet, row, col),
@@ -597,6 +604,115 @@ impl<'a> Engine<'a> {
             }
             _ => FormulaValue::error("#NAME?"),
         }
+    }
+
+    fn fn_ifs_multi(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        sheet: &str,
+        row: u32,
+        col: u32,
+    ) -> FormulaValue {
+        let (value_range, criteria_args) = if name == "COUNTIFS" {
+            (None, args)
+        } else {
+            if args.len() < 3 {
+                return FormulaValue::error("#VALUE!");
+            }
+            (Some(&args[0]), &args[1..])
+        };
+        if criteria_args.len() < 2 || criteria_args.len() % 2 != 0 {
+            return FormulaValue::error("#VALUE!");
+        }
+        let mut pairs = Vec::new();
+        for chunk in criteria_args.chunks(2) {
+            let range = match self.range_values(&chunk[0], sheet, row, col) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let criteria = self.eval_expr(&chunk[1], sheet, row, col);
+            if criteria.is_error() {
+                return criteria;
+            }
+            pairs.push((range, criteria));
+        }
+        let len = pairs[0].0.len();
+        if pairs.iter().any(|(range, _)| range.len() != len) {
+            return FormulaValue::error("#VALUE!");
+        }
+        let values = if let Some(range_expr) = value_range {
+            match self.range_values(range_expr, sheet, row, col) {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
+        } else {
+            Vec::new()
+        };
+        if name != "COUNTIFS" && values.len() != len {
+            return FormulaValue::error("#VALUE!");
+        }
+        let mut matched_idx = Vec::new();
+        for i in 0..len {
+            if pairs
+                .iter()
+                .all(|(range, criteria)| criteria_match(&range[i], criteria))
+            {
+                matched_idx.push(i);
+            }
+        }
+        match name {
+            "COUNTIFS" => FormulaValue::Number(matched_idx.len() as f64),
+            "SUMIFS" => FormulaValue::Number(
+                matched_idx
+                    .iter()
+                    .filter_map(|i| values.get(*i).and_then(|v| to_number(v).ok()))
+                    .sum(),
+            ),
+            "AVERAGEIFS" => {
+                let nums: Vec<f64> = matched_idx
+                    .iter()
+                    .filter_map(|i| values.get(*i).and_then(|v| to_number(v).ok()))
+                    .collect();
+                if nums.is_empty() {
+                    FormulaValue::error("#DIV/0!")
+                } else {
+                    FormulaValue::Number(nums.iter().sum::<f64>() / nums.len() as f64)
+                }
+            }
+            "MAXIFS" => matched_idx
+                .iter()
+                .filter_map(|i| values.get(*i).and_then(|v| to_number(v).ok()))
+                .fold(None, |acc: Option<f64>, n| {
+                    Some(acc.map(|a| a.max(n)).unwrap_or(n))
+                })
+                .map(FormulaValue::Number)
+                .unwrap_or(FormulaValue::Number(0.0)),
+            "MINIFS" => matched_idx
+                .iter()
+                .filter_map(|i| values.get(*i).and_then(|v| to_number(v).ok()))
+                .fold(None, |acc: Option<f64>, n| {
+                    Some(acc.map(|a| a.min(n)).unwrap_or(n))
+                })
+                .map(FormulaValue::Number)
+                .unwrap_or(FormulaValue::Number(0.0)),
+            _ => FormulaValue::error("#NAME?"),
+        }
+    }
+
+    fn fn_ifs_chain(&mut self, args: &[Expr], sheet: &str, row: u32, col: u32) -> FormulaValue {
+        if args.len() < 2 || args.len() % 2 != 0 {
+            return FormulaValue::error("#VALUE!");
+        }
+        for chunk in args.chunks(2) {
+            let cond = self.eval_expr(&chunk[0], sheet, row, col);
+            match to_bool(&cond) {
+                Ok(true) => return self.eval_expr(&chunk[1], sheet, row, col),
+                Ok(false) => {}
+                Err(e) => return e,
+            }
+        }
+        FormulaValue::error("#N/A")
     }
 
     fn fn_vlookup(
@@ -1170,6 +1286,10 @@ fn parse_criteria_rhs(rest: &str) -> FormulaValue {
 fn wildcard_match(text: &str, pattern: &str) -> bool {
     fn rec(t: &[char], p: &[char]) -> bool {
         match (t.first(), p.first()) {
+            (_, Some('~')) if p.len() >= 2 => match t.first() {
+                Some(a) if a.eq_ignore_ascii_case(&p[1]) => rec(&t[1..], &p[2..]),
+                _ => false,
+            },
             (_, Some('*')) => rec(t, &p[1..]) || (!t.is_empty() && rec(&t[1..], p)),
             (Some(_), Some('?')) => rec(&t[1..], &p[1..]),
             (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => rec(&t[1..], &p[1..]),
@@ -2088,6 +2208,41 @@ mod tests {
             eval(&ws, "TRIM(\"  a  b \")"),
             FormulaValue::Text("a b".into())
         );
+    }
+
+    #[test]
+    fn countifs_sumifs_maxifs_ifs() {
+        let mut ws = blank("Sheet1");
+        ws.rows.push(row_with(
+            1,
+            vec![text(1, 1, "pear"), text(1, 2, "north"), num(1, 3, 10.0)],
+        ));
+        ws.rows.push(row_with(
+            2,
+            vec![text(2, 1, "plum"), text(2, 2, "south"), num(2, 3, 4.0)],
+        ));
+        ws.rows.push(row_with(
+            3,
+            vec![text(3, 1, "pear"), text(3, 2, "north"), num(3, 3, 8.0)],
+        ));
+        assert_eq!(
+            eval(&ws, "COUNTIFS(A1:A3,\"pear\",C1:C3,\"<=10\")"),
+            FormulaValue::Number(2.0)
+        );
+        assert_eq!(
+            eval(&ws, "SUMIFS(C1:C3,B1:B3,\"north\")"),
+            FormulaValue::Number(18.0)
+        );
+        assert_eq!(
+            eval(&ws, "_xlfn.MAXIFS(C1:C3,B1:B3,\"north\")"),
+            FormulaValue::Number(10.0)
+        );
+        assert_eq!(
+            eval(&ws, "_xlfn.IFS(B1=\"north\",C1=10,B1=\"south\",C1<20)"),
+            FormulaValue::Bool(true)
+        );
+        assert_eq!(eval(&ws, "COUNTIF(A1,\"p?a*\")"), FormulaValue::Number(1.0));
+        assert_eq!(eval(&ws, "COUNTIF(A2,\"p~*m\")"), FormulaValue::Number(0.0));
     }
 
     #[test]

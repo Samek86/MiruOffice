@@ -339,11 +339,139 @@ fn expression_match(
     if f.eq_ignore_ascii_case("FALSE") {
         return false;
     }
-    if let Some(rest) = f.strip_prefix("LEN(") {
-        let _ = rest;
-        return !cell_text(find_cell(ws, row, col), shared).is_empty();
+    let shifted = shift_cf_formula(
+        f,
+        row as i32 - range.top as i32,
+        col as i32 - range.left as i32,
+    );
+    match crate::formula::evaluate_formula(&shifted, ws, &[], shared, row, col) {
+        crate::formula::FormulaValue::Bool(b) => b,
+        crate::formula::FormulaValue::Number(n) => n != 0.0,
+        crate::formula::FormulaValue::Text(s) => s.eq_ignore_ascii_case("TRUE"),
+        _ => {
+            if let Some(rest) = f.strip_prefix("LEN(") {
+                let _ = rest;
+                return !cell_text(find_cell(ws, row, col), shared).is_empty();
+            }
+            eval_simple_compare(ws, shared, f, range, row, col).unwrap_or(false)
+        }
     }
-    eval_simple_compare(ws, shared, f, range, row, col).unwrap_or(false)
+}
+
+fn shift_cf_formula(formula: &str, drow: i32, dcol: i32) -> String {
+    if drow == 0 && dcol == 0 {
+        return formula.to_string();
+    }
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        out.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some((consumed, shifted)) = shift_ref_at(&chars, i, drow, dcol) {
+            out.push_str(&shifted);
+            i += consumed;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn shift_ref_at(chars: &[char], start: usize, drow: i32, dcol: i32) -> Option<(usize, String)> {
+    let mut i = start;
+    let abs_col = chars.get(i) == Some(&'$');
+    if abs_col {
+        i += 1;
+    }
+    let col_start = i;
+    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    if i == col_start || i - col_start > 3 {
+        return None;
+    }
+    let abs_row = chars.get(i) == Some(&'$');
+    if abs_row {
+        i += 1;
+    }
+    let row_start = i;
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == row_start {
+        return None;
+    }
+    if i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '(') {
+        return None;
+    }
+    if start > 0 {
+        let prev = chars[start - 1];
+        if prev.is_ascii_alphanumeric() || prev == '_' {
+            return None;
+        }
+    }
+    let mut col_letters_end = col_start;
+    while col_letters_end < chars.len() && chars[col_letters_end].is_ascii_alphabetic() {
+        col_letters_end += 1;
+    }
+    let col_str: String = chars[col_start..col_letters_end].iter().collect();
+    let mut col = 0u32;
+    for b in col_str.chars() {
+        col = col * 26 + (b.to_ascii_uppercase() as u32 - 'A' as u32 + 1);
+    }
+    let row: u32 = chars[row_start..i]
+        .iter()
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let new_col = if abs_col {
+        col
+    } else {
+        (col as i32 + dcol).max(1) as u32
+    };
+    let new_row = if abs_row {
+        row
+    } else {
+        (row as i32 + drow).max(1) as u32
+    };
+    let mut shifted = String::new();
+    if abs_col {
+        shifted.push('$');
+    }
+    shifted.push_str(&col_index_letters(new_col));
+    if abs_row {
+        shifted.push('$');
+    }
+    shifted.push_str(&new_row.to_string());
+    Some((i - start, shifted))
+}
+
+fn col_index_letters(mut col: u32) -> String {
+    let mut out = String::new();
+    while col > 0 {
+        let rem = ((col - 1) % 26) as u8;
+        out.insert(0, (b'A' + rem) as char);
+        col = (col - 1) / 26;
+    }
+    out
 }
 
 fn top10_match(

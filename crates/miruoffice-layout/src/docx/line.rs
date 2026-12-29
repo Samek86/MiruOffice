@@ -273,16 +273,29 @@ pub(crate) fn layout_paragraph(p: &DocParagraph, ctx: &mut ParaLayoutCtx<'_>) ->
         // Positive first-line indent shifts the first line right; a hanging
         // indent (negative) shifts it left of the continuation indent.
         let shift = if first { first_extra } else { 0.0 };
-        let (wrap_left, wrap_right) = wrap_insets(
+        let split = wrap_split(
             ctx.wrap_boxes,
             line_y,
             line_y + line.height,
             ctx.content_left,
             ctx.content_width,
         );
+        let (wrap_left, wrap_right) = if split.is_some() {
+            (0.0, 0.0)
+        } else {
+            wrap_insets(
+                ctx.wrap_boxes,
+                line_y,
+                line_y + line.height,
+                ctx.content_left,
+                ctx.content_width,
+            )
+        };
         let line_left = indent_left + shift + wrap_left;
-        let line_width = (usable - shift - wrap_left - wrap_right).max(8.0);
-        apply_align(&mut line, align, line_width, last);
+        if split.is_none() {
+            let line_width = (usable - shift - wrap_left - wrap_right).max(8.0);
+            apply_align(&mut line, align, line_width, last);
+        }
         for piece in &mut line.pieces {
             piece.x += line_left;
         }
@@ -694,28 +707,45 @@ fn break_lines(
     while i < tokens.len() {
         let extra = if first { first_extra } else { 0.0 };
         y = skip_top_and_bottom(y, DEFAULT_SIZE * 1.4, ctx.wrap_boxes);
-        let (wrap_left, wrap_right) = wrap_insets(
+        let split = wrap_split(
             ctx.wrap_boxes,
             y,
             y + DEFAULT_SIZE * 1.4,
             ctx.content_left,
             ctx.content_width,
         );
+        let (wrap_left, wrap_right) = if split.is_some() {
+            (0.0, 0.0)
+        } else {
+            wrap_insets(
+                ctx.wrap_boxes,
+                y,
+                y + DEFAULT_SIZE * 1.4,
+                ctx.content_left,
+                ctx.content_width,
+            )
+        };
         let line_usable = (usable - wrap_left - wrap_right).max(8.0);
-        let line_width = (line_usable - extra).max(8.0);
+        let mut line_width = (line_usable - extra).max(8.0);
+        let mut slot_origin = 0.0_f32;
+        if let Some((left_w, _, _)) = split {
+            line_width = (left_w - extra).max(8.0);
+        }
         let mut pieces: Vec<LaidPiece> = Vec::new();
         let mut x = 0.0;
         let mut max_size: f32 = DEFAULT_SIZE;
         let mut max_img: f32 = 0.0;
         let start = i;
+        let mut hit_break = false;
         while i < tokens.len() {
             match &tokens[i] {
                 Token::Break => {
                     i += 1;
+                    hit_break = true;
                     break;
                 }
                 Token::Tab { style } => {
-                    let origin = indent_left + extra;
+                    let origin = indent_left + extra + slot_origin;
                     let stop = next_tab_stop(origin + x, &p.tab_stops, ctx.default_tab);
                     let (follow_w, decimal_w) = measure_tab_follow(&tokens, i + 1, measurer);
                     let target_abs = match stop.alignment.as_str() {
@@ -727,7 +757,7 @@ fn break_lines(
                     let next = (target_abs - origin).max(x);
                     let tab_w = (next - x).max(0.0);
                     pieces.push(LaidPiece {
-                        x,
+                        x: slot_origin + x,
                         width: tab_w,
                         kind: PieceKind::Leader {
                             text: String::new(),
@@ -747,7 +777,7 @@ fn break_lines(
                         break;
                     }
                     pieces.push(LaidPiece {
-                        x,
+                        x: slot_origin + x,
                         width: *width,
                         kind: PieceKind::Image {
                             path: path.clone(),
@@ -772,7 +802,7 @@ fn break_lines(
                         break;
                     }
                     pieces.push(LaidPiece {
-                        x,
+                        x: slot_origin + x,
                         width: *width,
                         kind: PieceKind::Shape {
                             width: *width,
@@ -797,7 +827,7 @@ fn break_lines(
                         break;
                     }
                     pieces.push(LaidPiece {
-                        x,
+                        x: slot_origin + x,
                         width: *width,
                         kind: PieceKind::Chart {
                             width: *width,
@@ -824,7 +854,7 @@ fn break_lines(
                         steal_from_previous(prev, text, style, measurer);
                     }
                     pieces.push(LaidPiece {
-                        x,
+                        x: slot_origin + x,
                         width: w,
                         kind: PieceKind::Text {
                             text: text.clone(),
@@ -837,11 +867,59 @@ fn break_lines(
                 }
             }
         }
+        if !hit_break
+            && let Some((_, right_origin, right_w)) = split
+            && slot_origin == 0.0
+            && i < tokens.len()
+        {
+            slot_origin = right_origin;
+            line_width = right_w.max(8.0);
+            x = 0.0;
+            while i < tokens.len() {
+                match &tokens[i] {
+                    Token::Break => {
+                        i += 1;
+                        break;
+                    }
+                    Token::Word { text, style, width } => {
+                        let w = *width;
+                        let fits = x + w <= line_width + 0.01 || x == 0.0;
+                        if !fits {
+                            break;
+                        }
+                        pieces.push(LaidPiece {
+                            x: slot_origin + x,
+                            width: w,
+                            kind: PieceKind::Text {
+                                text: text.clone(),
+                                style: style.clone(),
+                            },
+                        });
+                        x += w;
+                        max_size = max_size.max(style.size);
+                        i += 1;
+                    }
+                    Token::Tab { style } => {
+                        pieces.push(LaidPiece {
+                            x: slot_origin + x,
+                            width: ctx.default_tab,
+                            kind: PieceKind::Leader {
+                                text: String::new(),
+                                style: style.clone(),
+                            },
+                        });
+                        x += ctx.default_tab;
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
         if i == start {
             // Force progress on an oversized token.
             if let Some(Token::Word { text, style, width }) = tokens.get(i) {
                 pieces.push(LaidPiece {
-                    x: 0.0,
+                    x: slot_origin,
                     width: *width,
                     kind: PieceKind::Text {
                         text: text.clone(),
@@ -861,7 +939,7 @@ fn break_lines(
                 && text.chars().all(is_closing_punct)
             {
                 pieces.push(LaidPiece {
-                    x,
+                    x: slot_origin + x,
                     width: *width,
                     kind: PieceKind::Text {
                         text: text.clone(),
@@ -897,11 +975,21 @@ fn break_lines(
         }
         let natural = (max_size * 1.15).max(max_img + 2.0);
         let height = line_height(p, natural);
-        laid_push_line(&mut lines, pieces, x, height, max_size * 0.8);
+        let used = pieces.iter().map(|pce| pce.x + pce.width).fold(x, f32::max);
+        laid_push_line(&mut lines, pieces, used, height, max_size * 0.8);
         y += height;
         first = false;
     }
     lines
+}
+
+/// Ignore a 1 pt graze at a wrap edge. Word keeps the next line full-width
+/// when it starts on the frame bottom; a sub-point overlap otherwise steals
+/// a whole extra wrap line and pushes later floats down the page.
+const WRAP_EDGE_SLOP: f32 = 1.0;
+
+fn line_hits_wrap(line_top: f32, line_bottom: f32, w: &WrapBox) -> bool {
+    line_bottom > w.top + WRAP_EDGE_SLOP && line_top < w.bottom - WRAP_EDGE_SLOP
 }
 
 fn wrap_insets(
@@ -915,7 +1003,7 @@ fn wrap_insets(
     let mut left = 0.0_f32;
     let mut right = 0.0_f32;
     for w in wraps {
-        if w.top_and_bottom || line_bottom <= w.top || line_top >= w.bottom {
+        if w.top_and_bottom || !line_hits_wrap(line_top, line_bottom, w) {
             continue;
         }
         let mid = (content_left + content_right) * 0.5;
@@ -924,9 +1012,13 @@ fn wrap_insets(
         } else if w.right <= mid {
             left = left.max((w.right - content_left).max(0.0));
         } else {
-            // Float covers the middle: keep the larger remaining side.
             let left_space = (w.left - content_left).max(0.0);
             let right_space = (content_right - w.right).max(0.0);
+            if left_space >= 36.0 && right_space >= 36.0 {
+                // Both sides stay usable; wrap_split fills left then right.
+                continue;
+            }
+            // One side is too narrow: keep the larger remaining side.
             if left_space >= right_space {
                 right = right.max(content_width - left_space);
             } else {
@@ -935,6 +1027,32 @@ fn wrap_insets(
         }
     }
     (left, right)
+}
+
+/// When a float sits in the middle and both sides have room, return
+/// `(left_width, right_origin, right_width)` in content-left coordinates.
+fn wrap_split(
+    wraps: &[WrapBox],
+    line_top: f32,
+    line_bottom: f32,
+    content_left: f32,
+    content_width: f32,
+) -> Option<(f32, f32, f32)> {
+    let content_right = content_left + content_width;
+    let mid = (content_left + content_right) * 0.5;
+    for w in wraps {
+        if w.top_and_bottom || !line_hits_wrap(line_top, line_bottom, w) {
+            continue;
+        }
+        if w.left < mid && w.right > mid {
+            let left_space = (w.left - content_left).max(0.0);
+            let right_space = (content_right - w.right).max(0.0);
+            if left_space >= 36.0 && right_space >= 36.0 {
+                return Some((left_space, w.right - content_left, right_space));
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn wrap_box_from_anchor(
@@ -979,7 +1097,7 @@ fn skip_top_and_bottom_if(
             if !w.top_and_bottom || !pred(w) {
                 continue;
             }
-            if y + line_h > w.top && y < w.bottom {
+            if y + line_h > w.top + WRAP_EDGE_SLOP && y < w.bottom - WRAP_EDGE_SLOP {
                 y = w.bottom;
                 moved = true;
             }

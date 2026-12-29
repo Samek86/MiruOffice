@@ -563,13 +563,82 @@ fn paint_bars(
                 );
                 Rect::new(x, y0.min(y1), bar_w, (y1 - y0).abs().max(0.5))
             };
-            cmds.push(DrawCmd::FillRect { rect, color });
+            paint_bar_body(cmds, chart, rect, color, horizontal);
             if wants_label(chart, ser) {
                 let text = label_text(chart, ser, cat, val, pct);
                 paint_data_label(cmds, measurer, chart, &text, rect, horizontal);
             }
         }
     }
+}
+
+fn paint_bar_body(
+    cmds: &mut Vec<DrawCmd>,
+    chart: &ChartModel,
+    rect: Rect,
+    color: Color,
+    horizontal: bool,
+) {
+    if chart.three_d.is_some() {
+        paint_bar_extrusion(cmds, rect, color, horizontal);
+    }
+    cmds.push(DrawCmd::FillRect { rect, color });
+}
+
+fn paint_bar_extrusion(cmds: &mut Vec<DrawCmd>, rect: Rect, color: Color, horizontal: bool) {
+    let depth = if horizontal {
+        (rect.height * 0.35).clamp(3.0, 10.0)
+    } else {
+        (rect.width * 0.35).clamp(3.0, 10.0)
+    };
+    let dx = depth;
+    let dy = depth * 0.55;
+    let top = darken(color, 0.78);
+    let side = darken(color, 0.62);
+    let x = rect.origin.x;
+    let y = rect.origin.y;
+    let r = rect.right();
+    let b = rect.bottom();
+    cmds.push(DrawCmd::FillPath {
+        segs: vec![
+            PathSeg::MoveTo(Point { x: r, y }),
+            PathSeg::LineTo(Point {
+                x: r + dx,
+                y: y - dy,
+            }),
+            PathSeg::LineTo(Point {
+                x: r + dx,
+                y: b - dy,
+            }),
+            PathSeg::LineTo(Point { x: r, y: b }),
+            PathSeg::Close,
+        ],
+        color: side,
+    });
+    cmds.push(DrawCmd::FillPath {
+        segs: vec![
+            PathSeg::MoveTo(Point { x, y }),
+            PathSeg::LineTo(Point {
+                x: x + dx,
+                y: y - dy,
+            }),
+            PathSeg::LineTo(Point {
+                x: r + dx,
+                y: y - dy,
+            }),
+            PathSeg::LineTo(Point { x: r, y }),
+            PathSeg::Close,
+        ],
+        color: top,
+    });
+}
+
+fn darken(color: Color, factor: f32) -> Color {
+    Color::rgb(
+        ((color.r as f32) * factor).round() as u8,
+        ((color.g as f32) * factor).round() as u8,
+        ((color.b as f32) * factor).round() as u8,
+    )
 }
 
 fn paint_secondary_bars(
@@ -3572,6 +3641,48 @@ mod tests {
         assert!((slices[2].1 - 360.0).abs() < 0.01);
         let rotated = pie_slices(&[1.0, 1.0], 90.0);
         assert!((rotated[0].0 - 90.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn three_d_column_paints_extrusion_faces() {
+        let mut chart = ChartModel {
+            chart_type: "clusteredBar".into(),
+            categories: vec!["Q1".into(), "Q2".into()],
+            series: vec![dummy_series(&[10.0, 20.0])],
+            three_d: Some(ooxml_common::chart::ChartThreeD::default()),
+            ..ChartModel::default()
+        };
+        let mut cmds = Vec::new();
+        paint_chart(
+            &mut cmds,
+            &chart,
+            Rect::new(0.0, 0.0, 240.0, 160.0),
+            &crate::measure::ApproxMeasurer,
+        );
+        let faces = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        assert!(
+            faces >= 4,
+            "3-D columns should paint top and side faces, got {faces}"
+        );
+        chart.three_d = None;
+        let mut flat = Vec::new();
+        paint_chart(
+            &mut flat,
+            &chart,
+            Rect::new(0.0, 0.0, 240.0, 160.0),
+            &crate::measure::ApproxMeasurer,
+        );
+        let flat_faces = flat
+            .iter()
+            .filter(|c| matches!(c, DrawCmd::FillPath { .. }))
+            .count();
+        assert!(
+            faces > flat_faces,
+            "2-D columns should not add extrusion faces, 3d={faces} 2d={flat_faces}"
+        );
     }
 
     fn dummy_series(values: &[f64]) -> ChartSeries {
