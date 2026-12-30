@@ -29,6 +29,8 @@ pub struct PageView {
     scroll_x: f32,
     scroll_y: f32,
     zoom: f32,
+    fit_width: bool,
+    user_zoomed: bool,
     drag: Option<(f32, f32, f32, f32)>,
     selection: Option<Selection>,
     selecting: bool,
@@ -44,6 +46,8 @@ impl PageView {
             scroll_x: 0.0,
             scroll_y: 0.0,
             zoom: 1.0,
+            fit_width: false,
+            user_zoomed: false,
             drag: None,
             selection: None,
             selecting: false,
@@ -56,6 +60,7 @@ impl PageView {
         self.display_list = display_list;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.user_zoomed = false;
         self.selection = None;
         self.selecting = false;
     }
@@ -83,14 +88,47 @@ impl PageView {
 
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.1, 8.0);
+        self.user_zoomed = true;
+    }
+
+    /// Fit the widest page to the view's width (a host's preview pane, where
+    /// a page at 100% is wider than the pane and its right side is cut off).
+    /// Ctrl+wheel still zooms from the fitted size, and the next document
+    /// fits again.
+    pub fn set_fit_width(&mut self, fit_width: bool) {
+        self.fit_width = fit_width;
+    }
+
+    /// The zoom actually painted at `viewport_width`: the fit when fitting
+    /// and the user hasn't zoomed, else the set zoom.
+    fn zoom_at(&self, viewport_width: f32) -> f32 {
+        if self.fit_width && !self.user_zoomed {
+            fit_zoom(viewport_width, self.stack_size().0)
+        } else {
+            self.zoom
+        }
+    }
+
+    fn effective_zoom(&self) -> f32 {
+        match self.bounds.get() {
+            Some((_, _, w, _)) => self.zoom_at(w),
+            None => self.zoom,
+        }
+    }
+
+    /// Pixels the stack is shifted right so a stack narrower than the view
+    /// sits centered instead of against the left edge.
+    fn center_offset(&self, viewport_width: f32, zoom: f32) -> f32 {
+        ((viewport_width - self.stack_size().0 * zoom) * 0.5).max(0.0)
     }
 
     /// Mouse position to (page index, page x, page y). Points in the gap
     /// between pages clamp to the nearest page.
     fn page_point(&self, pos_x: f32, pos_y: f32) -> Option<(usize, f32, f32)> {
-        let (ox, oy, _, _) = self.bounds.get()?;
-        let stack_x = self.scroll_x + (pos_x - ox) / self.zoom;
-        let stack_y = self.scroll_y + (pos_y - oy) / self.zoom;
+        let (ox, oy, w, _) = self.bounds.get()?;
+        let zoom = self.zoom_at(w);
+        let stack_x = self.scroll_x + (pos_x - ox - self.center_offset(w, zoom)) / zoom;
+        let stack_y = self.scroll_y + (pos_y - oy) / zoom;
         let max_w = self
             .display_list
             .pages
@@ -128,8 +166,15 @@ impl PageView {
 
     fn clamp_scroll(&mut self) {
         let (width, height) = self.stack_size();
-        self.scroll_x = self.scroll_x.clamp(0.0, width.max(0.0));
-        self.scroll_y = self.scroll_y.clamp(0.0, height.max(0.0));
+        let (max_x, max_y) = match self.bounds.get() {
+            Some((_, _, w, h)) => {
+                let zoom = self.zoom_at(w);
+                ((width - w / zoom).max(0.0), (height - h / zoom).max(0.0))
+            }
+            None => (width.max(0.0), height.max(0.0)),
+        };
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
     }
 }
 
@@ -145,7 +190,9 @@ impl Render for PageView {
         let images = self.images.clone();
         let scroll_x = self.scroll_x;
         let scroll_y = self.scroll_y;
-        let zoom = self.zoom;
+        let set_zoom = self.zoom;
+        let fitting = self.fit_width && !self.user_zoomed;
+        let stack_width = self.stack_size().0;
         let selection = self.selection;
         let bounds_cell = self.bounds.clone();
         div()
@@ -172,14 +219,20 @@ impl Render for PageView {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control {
-                    if delta.y < Pixels::ZERO {
-                        this.zoom = (this.zoom * 1.1).min(8.0);
-                    } else if delta.y > Pixels::ZERO {
-                        this.zoom = (this.zoom / 1.1).max(0.25);
+                    // Wheel up (positive y) zooms in, down zooms out.
+                    let base = this.effective_zoom();
+                    if delta.y > Pixels::ZERO {
+                        this.zoom = (base * 1.1).min(8.0);
+                        this.user_zoomed = true;
+                    } else if delta.y < Pixels::ZERO {
+                        this.zoom = (base / 1.1).max(0.1);
+                        this.user_zoomed = true;
                     }
+                    this.clamp_scroll();
                 } else {
-                    this.scroll_x -= delta.x.as_f32() / this.zoom;
-                    this.scroll_y -= delta.y.as_f32() / this.zoom;
+                    let zoom = this.effective_zoom();
+                    this.scroll_x -= delta.x.as_f32() / zoom;
+                    this.scroll_y -= delta.y.as_f32() / zoom;
                     this.clamp_scroll();
                 }
                 cx.notify();
@@ -241,8 +294,9 @@ impl Render for PageView {
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some((x, y, sx, sy)) = this.drag {
-                    this.scroll_x = sx - (event.position.x.as_f32() - x) / this.zoom;
-                    this.scroll_y = sy - (event.position.y.as_f32() - y) / this.zoom;
+                    let zoom = this.effective_zoom();
+                    this.scroll_x = sx - (event.position.x.as_f32() - x) / zoom;
+                    this.scroll_y = sy - (event.position.y.as_f32() - y) / zoom;
                     this.clamp_scroll();
                     cx.notify();
                 } else if this.selecting {
@@ -271,13 +325,20 @@ impl Render for PageView {
                     },
                     move |bounds, _, window, cx| {
                         window.paint_quad(fill(bounds, rgb(BACKDROP)));
+                        let zoom = if fitting {
+                            fit_zoom(bounds.size.width.as_f32(), stack_width)
+                        } else {
+                            set_zoom
+                        };
+                        let center =
+                            ((bounds.size.width.as_f32() - stack_width * zoom) * 0.5).max(0.0);
                         let mut y = PAGE_GAP;
                         let max_w = list.pages.iter().map(|p| p.width).fold(0.0_f32, f32::max);
                         for (page_index, page) in list.pages.iter().enumerate() {
                             let x = PAGE_GAP + ((max_w - page.width) / 2.0).max(0.0);
                             let shadow = gpui::Bounds {
                                 origin: point(
-                                    bounds.origin.x + px((x - scroll_x + 3.0) * zoom),
+                                    bounds.origin.x + px(center + (x - scroll_x + 3.0) * zoom),
                                     bounds.origin.y + px((y - scroll_y + 3.0) * zoom),
                                 ),
                                 size: size(px(page.width * zoom), px(page.height * zoom)),
@@ -285,7 +346,7 @@ impl Render for PageView {
                             window.paint_quad(fill(shadow, rgb(SHADOW)));
                             let page_canvas = gpui::Bounds {
                                 origin: point(
-                                    bounds.origin.x + px((x - scroll_x) * zoom),
+                                    bounds.origin.x + px(center + (x - scroll_x) * zoom),
                                     bounds.origin.y + px((y - scroll_y) * zoom),
                                 ),
                                 size: size(px(page.width * zoom), px(page.height * zoom)),
@@ -318,5 +379,33 @@ impl Render for PageView {
                 )
                 .size_full(),
             )
+    }
+}
+
+/// Zoom that fits a stack `stack_width` points wide into `viewport_width`
+/// pixels, kept in the same range as a hand-set zoom.
+fn fit_zoom(viewport_width: f32, stack_width: f32) -> f32 {
+    if viewport_width <= 0.0 || stack_width <= 0.0 {
+        return 1.0;
+    }
+    (viewport_width / stack_width).clamp(0.1, 8.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_zoom;
+
+    #[test]
+    fn fit_zoom_shrinks_a_page_into_a_narrow_pane() {
+        // A 612pt page plus gaps in a 350px preview pane.
+        let zoom = fit_zoom(350.0, 660.0);
+        assert!((zoom - 350.0 / 660.0).abs() < 1e-6);
+        assert!(660.0 * zoom <= 350.0);
+    }
+
+    #[test]
+    fn fit_zoom_of_nothing_is_one() {
+        assert_eq!(fit_zoom(0.0, 660.0), 1.0);
+        assert_eq!(fit_zoom(350.0, 0.0), 1.0);
     }
 }

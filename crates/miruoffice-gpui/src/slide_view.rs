@@ -29,6 +29,8 @@ pub struct SlideView {
     zoom: f32,
     selection: Option<Selection>,
     selecting: bool,
+    auto_focus: bool,
+    wheel_accum: f32,
     press: Option<(f32, f32)>,
     bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     focus: FocusHandle,
@@ -43,6 +45,8 @@ impl SlideView {
             zoom: 1.0,
             selection: None,
             selecting: false,
+            auto_focus: true,
+            wheel_accum: 0.0,
             press: None,
             bounds: Rc::new(Cell::new(None)),
             focus: cx.focus_handle(),
@@ -80,6 +84,13 @@ impl SlideView {
 
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.25, 8.0);
+    }
+
+    /// Whether rendering takes the keyboard. A host embedding the view in a
+    /// preview pane turns this off, so the pane never traps the host list's
+    /// arrows and Space; clicking the slide still focuses it.
+    pub fn set_auto_focus(&mut self, auto_focus: bool) {
+        self.auto_focus = auto_focus;
     }
 
     pub fn slide_index(&self) -> usize {
@@ -126,7 +137,7 @@ impl Focusable for SlideView {
 
 impl Render for SlideView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focus.is_focused(window) {
+        if self.auto_focus && !self.focus.is_focused(window) {
             window.focus(&self.focus, cx);
         }
         let list = self.display_list.clone();
@@ -146,14 +157,27 @@ impl Render for SlideView {
             .overflow_hidden()
             .cursor_text()
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control {
-                    let delta = event.delta.pixel_delta(px(16.0));
-                    if delta.y < Pixels::ZERO {
+                    if delta.y > Pixels::ZERO {
                         this.zoom = (this.zoom * 1.1).min(8.0);
-                    } else if delta.y > Pixels::ZERO {
+                    } else if delta.y < Pixels::ZERO {
                         this.zoom = (this.zoom / 1.1).max(0.25);
                     }
                     cx.notify();
+                } else {
+                    // Plain wheel steps slides (down = next), accumulated so
+                    // a trackpad's small deltas don't skip several at once.
+                    this.wheel_accum += delta.y.as_f32();
+                    if this.wheel_accum <= -50.0 {
+                        this.wheel_accum = 0.0;
+                        this.next_slide();
+                        cx.notify();
+                    } else if this.wheel_accum >= 50.0 {
+                        this.wheel_accum = 0.0;
+                        this.prev_slide();
+                        cx.notify();
+                    }
                 }
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {

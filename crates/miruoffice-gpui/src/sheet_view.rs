@@ -149,10 +149,10 @@ impl Render for SheetView {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control {
-                    // Wheel up (negative y in GPUI) zooms in.
-                    if delta.y < Pixels::ZERO {
+                    // Wheel up (positive y) zooms in, down zooms out.
+                    if delta.y > Pixels::ZERO {
                         this.zoom = (this.zoom * 1.1).min(8.0);
-                    } else if delta.y > Pixels::ZERO {
+                    } else if delta.y < Pixels::ZERO {
                         this.zoom = (this.zoom / 1.1).max(0.25);
                     }
                 } else {

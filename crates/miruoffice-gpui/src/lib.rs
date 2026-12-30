@@ -31,6 +31,9 @@
 //! }
 //! ```
 //!
+//! In a preview pane, call [`open_document_embedded`] instead: it never
+//! takes the keyboard on its own and fits Word pages to the pane's width.
+//!
 //! Disable legacy `.doc` / `.xls` / `.ppt` with
 //! `default-features = false` on this crate. The `legacy` feature is on by
 //! default.
@@ -99,7 +102,7 @@ mod styles_json;
 mod tabs;
 
 pub use measure::GpuiMeasurer;
-pub use office_view::{OfficeView, open_document};
+pub use office_view::{OfficeView, open_document, open_document_embedded};
 pub use page_view::PageView;
 pub use paint::{
     ImageTable, PaintFrame, PaintPage, decode_image, paint_display_list, paint_page, to_hsla,

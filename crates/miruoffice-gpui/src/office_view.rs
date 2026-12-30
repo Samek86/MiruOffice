@@ -27,14 +27,37 @@ pub fn open_document(
     file_name: &str,
     cx: &mut impl AppContext,
 ) -> Result<Entity<OfficeView>, String> {
+    open(bytes, file_name, false, cx)
+}
+
+/// Like [`open_document`], for a host's preview pane or Quick Look: the view
+/// never takes the keyboard on its own (a slide view would trap the host
+/// list's arrows and Space), and Word pages fit the pane's width instead of
+/// running off its right edge. Clicking the view still focuses it, so slide
+/// keys and text selection work once the user is in it.
+pub fn open_document_embedded(
+    bytes: Vec<u8>,
+    file_name: &str,
+    cx: &mut impl AppContext,
+) -> Result<Entity<OfficeView>, String> {
+    open(bytes, file_name, true, cx)
+}
+
+fn open(
+    bytes: Vec<u8>,
+    file_name: &str,
+    embedded: bool,
+    cx: &mut impl AppContext,
+) -> Result<Entity<OfficeView>, String> {
     let format = load::detect_format(file_name, &bytes)?;
     let name = file_name.to_string();
-    Ok(cx.new(|cx| OfficeView::start(bytes, name, format, cx)))
+    Ok(cx.new(|cx| OfficeView::start(bytes, name, format, embedded, cx)))
 }
 
 /// Host-facing viewer. Renders the matching sheet, page, or slide surface
 /// internally, including zoom, scroll, sheet tabs, and slide navigation.
 pub struct OfficeView {
+    embedded: bool,
     file_name: SharedString,
     loading: bool,
     error: Option<SharedString>,
@@ -62,8 +85,15 @@ enum Pending {
 }
 
 impl OfficeView {
-    fn start(bytes: Vec<u8>, file_name: String, format: Format, cx: &mut Context<Self>) -> Self {
+    fn start(
+        bytes: Vec<u8>,
+        file_name: String,
+        format: Format,
+        embedded: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut view = Self {
+            embedded,
             file_name: file_name.into(),
             loading: true,
             error: None,
@@ -171,16 +201,19 @@ impl OfficeView {
         match pending {
             Pending::Document(pending) => {
                 let list = layout_document(&pending.document, &measurer);
+                let embedded = self.embedded;
                 if let Some(view) = &self.page_view {
                     view.update(cx, |view, cx| {
                         view.set_display_list(list);
                         view.set_images(pending.images);
+                        view.set_fit_width(embedded);
                         cx.notify();
                     });
                 } else {
                     let view = cx.new(|cx| {
                         let mut view = PageView::new(list, cx);
                         view.set_images(pending.images);
+                        view.set_fit_width(embedded);
                         view
                     });
                     self.page_view = Some(view);
@@ -188,16 +221,19 @@ impl OfficeView {
             }
             Pending::Deck(pending) => {
                 let list = layout_presentation(&pending.presentation, &measurer);
+                let embedded = self.embedded;
                 if let Some(view) = &self.slide_view {
                     view.update(cx, |view, cx| {
                         view.set_display_list(list);
                         view.set_images(pending.images);
+                        view.set_auto_focus(!embedded);
                         cx.notify();
                     });
                 } else {
                     let view = cx.new(|cx| {
                         let mut view = SlideView::new(list, cx);
                         view.set_images(pending.images);
+                        view.set_auto_focus(!embedded);
                         view
                     });
                     self.slide_view = Some(view);
