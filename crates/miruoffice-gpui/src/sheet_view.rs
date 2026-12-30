@@ -19,6 +19,9 @@ use crate::selection::{
 
 /// Interactive sheet surface. Owns the display list, scroll offset in points,
 /// and paint-time zoom.
+/// Last painted bounds (x, y, width, height), for mouse hit-testing.
+type BoundsCell = Rc<Cell<Option<(f32, f32, f32, f32)>>>;
+
 pub struct SheetView {
     display_list: DisplayList,
     images: ImageTable,
@@ -28,7 +31,7 @@ pub struct SheetView {
     drag: Option<(f32, f32, f32, f32)>,
     selection: Option<Selection>,
     selecting: bool,
-    bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    bounds: BoundsCell,
     focus: FocusHandle,
 }
 

@@ -23,6 +23,9 @@ const SHADOW: u32 = 0x3a3a3a;
 
 /// Interactive page stack. Owns the display list, scroll offset in points,
 /// and paint-time zoom.
+/// Last painted bounds (x, y, width, height), for mouse hit-testing.
+type BoundsCell = Rc<Cell<Option<(f32, f32, f32, f32)>>>;
+
 pub struct PageView {
     display_list: DisplayList,
     images: ImageTable,
@@ -34,7 +37,7 @@ pub struct PageView {
     drag: Option<(f32, f32, f32, f32)>,
     selection: Option<Selection>,
     selecting: bool,
-    bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    bounds: BoundsCell,
     focus: FocusHandle,
 }
 

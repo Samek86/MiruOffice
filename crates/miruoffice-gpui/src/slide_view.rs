@@ -22,6 +22,9 @@ const COUNTER: u32 = 0xf0f0f0;
 
 /// Interactive slide surface. Shows one slide fitted to the window, with
 /// keyboard / click navigation and optional Ctrl+wheel zoom.
+/// Last painted bounds (x, y, width, height), for mouse hit-testing.
+type BoundsCell = Rc<Cell<Option<(f32, f32, f32, f32)>>>;
+
 pub struct SlideView {
     display_list: DisplayList,
     images: ImageTable,
@@ -32,7 +35,7 @@ pub struct SlideView {
     auto_focus: bool,
     wheel_accum: f32,
     press: Option<(f32, f32)>,
-    bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
+    bounds: BoundsCell,
     focus: FocusHandle,
 }
 
