@@ -128,7 +128,7 @@ impl Selection {
                 prev = Some((
                     page,
                     run.origin.y,
-                    run.origin.x + estimated_width(piece, run.font_size),
+                    run.origin.x + estimated_width(&run.text[..to], run.font_size),
                     run.font_size,
                 ));
             }

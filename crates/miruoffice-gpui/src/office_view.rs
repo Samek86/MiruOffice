@@ -207,6 +207,7 @@ impl OfficeView {
                         view.set_display_list(list);
                         view.set_images(pending.images);
                         view.set_fit_width(embedded);
+                        view.set_auto_focus(!embedded);
                         cx.notify();
                     });
                 } else {
@@ -214,6 +215,7 @@ impl OfficeView {
                         let mut view = PageView::new(list, cx);
                         view.set_images(pending.images);
                         view.set_fit_width(embedded);
+                        view.set_auto_focus(!embedded);
                         view
                     });
                     self.page_view = Some(view);
@@ -306,7 +308,9 @@ impl OfficeView {
                 other_sheets: &other_refs,
             },
         );
+        let embedded = self.embedded;
         state.view.update(cx, |view, cx| {
+            view.set_auto_focus(!embedded);
             view.set_display_list(list);
             view.set_images(pending.images);
             cx.notify();

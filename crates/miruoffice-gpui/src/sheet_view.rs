@@ -31,6 +31,7 @@ pub struct SheetView {
     drag: Option<(f32, f32, f32, f32)>,
     selection: Option<Selection>,
     selecting: bool,
+    auto_focus: bool,
     bounds: BoundsCell,
     focus: FocusHandle,
 }
@@ -46,6 +47,7 @@ impl SheetView {
             drag: None,
             selection: None,
             selecting: false,
+            auto_focus: true,
             bounds: Rc::new(Cell::new(None)),
             focus: cx.focus_handle(),
         }
@@ -92,6 +94,11 @@ impl SheetView {
         self.zoom
     }
 
+    /// Whether rendering takes the keyboard (off when embedded in a preview pane).
+    pub fn set_auto_focus(&mut self, auto_focus: bool) {
+        self.auto_focus = auto_focus;
+    }
+
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.1, 8.0);
     }
@@ -115,13 +122,18 @@ impl SheetView {
             .first()
             .map(|p| (p.width, p.height))
             .unwrap_or((0.0, 0.0));
-        // Same 50px slack on the right, clear of a host vertical scrollbar.
-        let right_margin = 50.0 / self.zoom.max(f32::EPSILON);
-        self.scroll_x = self.scroll_x.clamp(0.0, (width + right_margin).max(0.0));
-        // Slack below the last row (50 screen px), so it can scroll clear of
-        // a host scrollbar or the sheet tab bar at the bottom edge.
-        let bottom_margin = 50.0 / self.zoom.max(f32::EPSILON);
-        self.scroll_y = self.scroll_y.clamp(0.0, (height + bottom_margin).max(0.0));
+        // 50 screen px of slack past the last row/column, so it can scroll clear
+        // of a host scrollbar or the sheet tab bar -- measured from the viewport,
+        // so the sheet itself never scrolls away into a blank screen.
+        let zoom = self.zoom.max(f32::EPSILON);
+        let (view_w, view_h) = self
+            .bounds
+            .get()
+            .map(|(_, _, w, h)| (w / zoom, h / zoom))
+            .unwrap_or((0.0, 0.0));
+        let slack = 50.0 / zoom;
+        self.scroll_x = self.scroll_x.clamp(0.0, (width - view_w + slack).max(0.0));
+        self.scroll_y = self.scroll_y.clamp(0.0, (height - view_h + slack).max(0.0));
     }
 }
 
@@ -132,7 +144,10 @@ impl Focusable for SheetView {
 }
 
 impl Render for SheetView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.auto_focus && !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         let list = self.display_list.clone();
         let images = self.images.clone();
         let scroll_x = self.scroll_x;
@@ -233,6 +248,13 @@ impl Render for SheetView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    // Released outside the element: no ghost selection follows the
+                    // pointer around afterwards.
+                    this.selecting = false;
+                    this.drag = None;
+                    return;
+                }
                 if let Some((x, y, sx, sy)) = this.drag {
                     this.scroll_x = sx - (event.position.x.as_f32() - x) / this.zoom;
                     this.scroll_y = sy - (event.position.y.as_f32() - y) / this.zoom;

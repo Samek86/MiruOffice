@@ -35,6 +35,8 @@ pub struct SlideView {
     auto_focus: bool,
     wheel_accum: f32,
     press: Option<(f32, f32)>,
+    /// The press landed off any text, so a plain click there may advance.
+    press_missed_text: bool,
     bounds: BoundsCell,
     focus: FocusHandle,
 }
@@ -51,6 +53,7 @@ impl SlideView {
             auto_focus: true,
             wheel_accum: 0.0,
             press: None,
+            press_missed_text: false,
             bounds: Rc::new(Cell::new(None)),
             focus: cx.focus_handle(),
         }
@@ -234,10 +237,12 @@ impl Render for SlideView {
                         return;
                     };
                     let Some(pos) = hit_test(&this.display_list, this.index, x, y, window) else {
+                        this.press_missed_text = true;
                         this.selection = None;
                         cx.notify();
                         return;
                     };
+                    this.press_missed_text = false;
                     if event.modifiers.shift && this.selection.is_some() {
                         if let Some(sel) = &mut this.selection {
                             sel.head = pos;
@@ -257,6 +262,10 @@ impl Render for SlideView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    this.selecting = false;
+                    return;
+                }
                 if !this.selecting {
                     return;
                 }
@@ -282,7 +291,14 @@ impl Render for SlideView {
                         (event.position.x.as_f32() - x).abs() < 4.0
                             && (event.position.y.as_f32() - y).abs() < 4.0
                     });
-                    if clicked && this.selection.is_none_or(|sel| sel.is_empty()) {
+                    // Only a click off the text advances, and only standalone: the
+                    // first click of a double-click on a word must not turn the
+                    // slide, and an embedded click is just taking focus.
+                    if clicked
+                        && this.auto_focus
+                        && this.press_missed_text
+                        && this.selection.is_none_or(|sel| sel.is_empty())
+                    {
                         this.selection = None;
                         this.next_slide();
                     }

@@ -37,6 +37,7 @@ pub struct PageView {
     drag: Option<(f32, f32, f32, f32)>,
     selection: Option<Selection>,
     selecting: bool,
+    auto_focus: bool,
     bounds: BoundsCell,
     focus: FocusHandle,
 }
@@ -54,6 +55,7 @@ impl PageView {
             drag: None,
             selection: None,
             selecting: false,
+            auto_focus: true,
             bounds: Rc::new(Cell::new(None)),
             focus: cx.focus_handle(),
         }
@@ -104,6 +106,11 @@ impl PageView {
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.1, 8.0);
         self.user_zoomed = true;
+    }
+
+    /// Whether rendering takes the keyboard (off when embedded in a preview pane).
+    pub fn set_auto_focus(&mut self, auto_focus: bool) {
+        self.auto_focus = auto_focus;
     }
 
     /// Fit the widest page to the view's width (a host's preview pane, where
@@ -200,7 +207,10 @@ impl Focusable for PageView {
 }
 
 impl Render for PageView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.auto_focus && !self.focus.is_focused(window) {
+            window.focus(&self.focus, cx);
+        }
         let list = self.display_list.clone();
         let images = self.images.clone();
         let scroll_x = self.scroll_x;
@@ -308,6 +318,13 @@ impl Render for PageView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    // Released outside the element: no ghost selection follows the
+                    // pointer around afterwards.
+                    this.selecting = false;
+                    this.drag = None;
+                    return;
+                }
                 if let Some((x, y, sx, sy)) = this.drag {
                     let zoom = this.effective_zoom();
                     this.scroll_x = sx - (event.position.x.as_f32() - x) / zoom;
