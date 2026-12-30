@@ -5,8 +5,8 @@
 //! `miruoffice-gpui` is the crate a host links. Call [`open_document`] with
 //! the file bytes and name; the returned [`OfficeView`] entity detects the
 //! format, parses on a background executor, and paints Word pages, Excel
-//! sheets, or PowerPoint slides internally. Zoom, scroll, sheet tabs, and
-//! slide navigation stay inside the view.
+//! sheets, or PowerPoint slides internally. Zoom, scroll, sheet tabs, slide
+//! navigation, and text selection (drag, Ctrl+C / Ctrl+A) stay inside.
 //!
 //! ```rust,no_run
 //! use gpui::{prelude::*, Context, IntoElement, ParentElement, Render, Styled, Window, div};
@@ -50,7 +50,7 @@
 //!    the package path layout stored on [`miruoffice_core::DrawCmd::ImagePath`].
 //!    Failed decode paints a placeholder rectangle.
 //! 4. Place the `SheetView` entity in the host tree. It handles wheel
-//!    scroll, Ctrl+wheel zoom (wheel up zooms in), and drag-to-scroll.
+//!    scroll, Ctrl+wheel zoom (wheel up zooms in), and drag text selection.
 //! 5. Optionally add a [`SheetTabBar`] and switch sheets in the click
 //!    callback by laying out the newly selected sheet and calling
 //!    [`SheetView::set_display_list`].
@@ -92,6 +92,7 @@ mod measure;
 mod office_view;
 mod page_view;
 mod paint;
+mod selection;
 mod sheet_view;
 mod slide_view;
 mod styles_json;

@@ -1,16 +1,21 @@
 //! [`SheetView`] entity: display list, scroll offset, and zoom.
 
+use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, RenderImage,
-    ScrollEvent, Styled, Window, canvas, div, px, rgb,
+    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    RenderImage, ScrollEvent, Styled, Window, canvas, div, px, rgb,
 };
 use miruoffice_core::DisplayList;
 
 use crate::paint::{ImageTable, PaintFrame, decode_image, paint_display_list};
+use crate::selection::{
+    Selection, handle_key, hit_test, paint_selection, run_selection, word_selection,
+};
 
 /// Interactive sheet surface. Owns the display list, scroll offset in points,
 /// and paint-time zoom.
@@ -21,6 +26,9 @@ pub struct SheetView {
     scroll_y: f32,
     zoom: f32,
     drag: Option<(f32, f32, f32, f32)>,
+    selection: Option<Selection>,
+    selecting: bool,
+    bounds: Rc<Cell<Option<(f32, f32, f32, f32)>>>,
     focus: FocusHandle,
 }
 
@@ -33,6 +41,9 @@ impl SheetView {
             scroll_y: 0.0,
             zoom: 1.0,
             drag: None,
+            selection: None,
+            selecting: false,
+            bounds: Rc::new(Cell::new(None)),
             focus: cx.focus_handle(),
         }
     }
@@ -41,6 +52,8 @@ impl SheetView {
         self.display_list = display_list;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.selection = None;
+        self.selecting = false;
     }
 
     pub fn set_image_bytes(&mut self, path: impl Into<String>, bytes: &[u8]) {
@@ -72,6 +85,14 @@ impl SheetView {
         (self.scroll_x, self.scroll_y)
     }
 
+    fn page_point(&self, pos_x: f32, pos_y: f32) -> Option<(f32, f32)> {
+        let (ox, oy, _, _) = self.bounds.get()?;
+        Some((
+            self.scroll_x + (pos_x - ox) / self.zoom,
+            self.scroll_y + (pos_y - oy) / self.zoom,
+        ))
+    }
+
     fn clamp_scroll(&mut self) {
         let (width, height) = self
             .display_list
@@ -79,7 +100,9 @@ impl SheetView {
             .first()
             .map(|p| (p.width, p.height))
             .unwrap_or((0.0, 0.0));
-        self.scroll_x = self.scroll_x.clamp(0.0, width.max(0.0));
+        // Same 50px slack on the right, clear of a host vertical scrollbar.
+        let right_margin = 50.0 / self.zoom.max(f32::EPSILON);
+        self.scroll_x = self.scroll_x.clamp(0.0, (width + right_margin).max(0.0));
         // Slack below the last row (50 screen px), so it can scroll clear of
         // a host scrollbar or the sheet tab bar at the bottom edge.
         let bottom_margin = 50.0 / self.zoom.max(f32::EPSILON);
@@ -100,12 +123,29 @@ impl Render for SheetView {
         let scroll_x = self.scroll_x;
         let scroll_y = self.scroll_y;
         let zoom = self.zoom;
+        let selection = self.selection;
+        let bounds_cell = self.bounds.clone();
         div()
             .id("sheet-view")
             .track_focus(&self.focus)
             .size_full()
             .bg(rgb(0xffffff))
             .overflow_hidden()
+            .cursor_text()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let control =
+                    event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if handle_key(
+                    &mut this.selection,
+                    &this.display_list,
+                    true,
+                    event.keystroke.key.as_str(),
+                    control,
+                    cx,
+                ) {
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control {
@@ -124,6 +164,38 @@ impl Render for SheetView {
             }))
             .on_mouse_down(
                 MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    let Some((x, y)) =
+                        this.page_point(event.position.x.as_f32(), event.position.y.as_f32())
+                    else {
+                        return;
+                    };
+                    let Some(pos) = hit_test(&this.display_list, 0, x, y, window) else {
+                        this.selection = None;
+                        cx.notify();
+                        return;
+                    };
+                    if event.modifiers.shift && this.selection.is_some() {
+                        if let Some(sel) = &mut this.selection {
+                            sel.head = pos;
+                        }
+                    } else if event.click_count >= 3 {
+                        this.selection = Some(run_selection(&this.display_list, pos));
+                    } else if event.click_count == 2 {
+                        this.selection = Some(word_selection(&this.display_list, pos));
+                    } else {
+                        this.selection = Some(Selection {
+                            anchor: pos,
+                            head: pos,
+                        });
+                    }
+                    this.selecting = true;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
                 cx.listener(|this, event: &MouseDownEvent, _, _| {
                     this.drag = Some((
                         event.position.x.as_f32(),
@@ -136,20 +208,45 @@ impl Render for SheetView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, _| {
+                    this.selecting = false;
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _: &MouseUpEvent, _, _| {
                     this.drag = None;
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if let Some((x, y, sx, sy)) = this.drag {
                     this.scroll_x = sx - (event.position.x.as_f32() - x) / this.zoom;
                     this.scroll_y = sy - (event.position.y.as_f32() - y) / this.zoom;
                     this.clamp_scroll();
                     cx.notify();
+                } else if this.selecting {
+                    let Some((x, y)) =
+                        this.page_point(event.position.x.as_f32(), event.position.y.as_f32())
+                    else {
+                        return;
+                    };
+                    if let Some(pos) = hit_test(&this.display_list, 0, x, y, window)
+                        && let Some(sel) = &mut this.selection
+                    {
+                        sel.head = pos;
+                        cx.notify();
+                    }
                 }
             }))
             .child(
                 canvas(
-                    |_, _, _| (),
+                    move |bounds, _, _| {
+                        bounds_cell.set(Some((
+                            bounds.origin.x.as_f32(),
+                            bounds.origin.y.as_f32(),
+                            bounds.size.width.as_f32(),
+                            bounds.size.height.as_f32(),
+                        )));
+                    },
                     move |bounds, _, window, cx| {
                         paint_display_list(
                             PaintFrame {
@@ -163,6 +260,19 @@ impl Render for SheetView {
                             window,
                             cx,
                         );
+                        if let Some(sel) = selection {
+                            paint_selection(
+                                &list,
+                                sel,
+                                0,
+                                (
+                                    bounds.origin.x.as_f32() - scroll_x * zoom,
+                                    bounds.origin.y.as_f32() - scroll_y * zoom,
+                                ),
+                                zoom,
+                                window,
+                            );
+                        }
                     },
                 )
                 .size_full(),
