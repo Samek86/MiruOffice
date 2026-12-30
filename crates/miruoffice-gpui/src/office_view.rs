@@ -1,8 +1,8 @@
 //! [`OfficeView`]: one entity a host embeds for Word, Excel, or PowerPoint.
 
 use gpui::{
-    AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled, Window,
-    div, prelude::*, rgb,
+    App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString, Styled,
+    Window, div, prelude::*, rgb,
 };
 use miruoffice_core::Format;
 use miruoffice_layout::{LayoutContext, layout_document, layout_presentation, layout_sheet_with};
@@ -105,6 +105,30 @@ impl OfficeView {
         };
         view.spawn_parse(bytes, format, cx);
         view
+    }
+
+    /// Current slide and slide count, for a presentation that has laid out;
+    /// `None` while loading, on error, or for Word/Excel. A host whose own
+    /// keys turn slides (Quick Look page keys) reads this and calls
+    /// [`Self::go_to_slide`], since an embedded view does not take the
+    /// keyboard until clicked.
+    pub fn slide_position(&self, cx: &App) -> Option<(usize, usize)> {
+        let view = self.slide_view.as_ref()?.read(cx);
+        Some((view.slide_index(), view.slide_count()))
+    }
+
+    /// Shows slide `index` (clamped). False when this is not a laid-out
+    /// presentation.
+    pub fn go_to_slide(&mut self, index: usize, cx: &mut Context<Self>) -> bool {
+        let Some(view) = &self.slide_view else {
+            return false;
+        };
+        view.update(cx, |view, cx| {
+            view.go_to(index);
+            cx.notify();
+        });
+        cx.notify();
+        true
     }
 
     fn spawn_parse(&mut self, bytes: Vec<u8>, format: Format, cx: &mut Context<Self>) {
