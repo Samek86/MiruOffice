@@ -374,14 +374,14 @@ pub fn paint_selection(
             continue;
         }
         let font_px = (run.font_size * zoom).max(1.0);
-        let (prefix_w, ascent) = shaped_width(run, &run.text[..from], font_px, window);
+        let (prefix_w, _) = shaped_width(run, &run.text[..from], font_px, window);
         let (segment_w, _) = shaped_width(run, &run.text[from..to], font_px, window);
         let bounds: Bounds<Pixels> = Bounds {
             origin: point(
                 px(origin.0 + run.origin.x * zoom + prefix_w),
-                px(origin.1 + run.origin.y * zoom - ascent),
+                px(origin.1 + run.origin.y * zoom - font_px * 0.85),
             ),
-            size: size(px(segment_w.max(2.0)), px(font_px * 1.25)),
+            size: size(px(segment_w.max(2.0)), px(font_px * 1.15)),
         };
         window.paint_quad(fill(bounds, color));
     }

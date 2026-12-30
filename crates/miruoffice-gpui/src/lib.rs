@@ -107,6 +107,7 @@ pub use page_view::PageView;
 pub use paint::{
     ImageTable, PaintFrame, PaintPage, decode_image, paint_display_list, paint_page, to_hsla,
 };
+pub use selection::{Selection, TextPos, paint_selection};
 pub use sheet_view::SheetView;
 pub use slide_view::SlideView;
 pub use tabs::{SheetTab, SheetTabBar};

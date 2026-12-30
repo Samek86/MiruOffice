@@ -16,7 +16,9 @@ use gpui::{
     ParentElement, Render, Styled, Window, canvas, div, px, rgb, size,
 };
 use miruoffice_core::{DisplayList, Format};
-use miruoffice_gpui::{GpuiMeasurer, PaintPage, SheetView, decode_image, paint_page};
+use miruoffice_gpui::{
+    GpuiMeasurer, PaintPage, Selection, SheetView, decode_image, paint_page, paint_selection,
+};
 use miruoffice_layout::{LayoutContext, layout_document, layout_presentation, layout_sheet_with};
 
 use crate::{load_deck, load_document, load_workbook_sheet};
@@ -30,6 +32,7 @@ pub struct CaptureArgs {
     pub sheet: Option<usize>,
     pub page: Option<usize>,
     pub zoom: f32,
+    pub select_all: bool,
     pub file: PathBuf,
 }
 
@@ -49,6 +52,7 @@ for fidelity testing.
   --sheet N        1-based sheet index (default: first sheet)
   --page N         1-based Word page or PowerPoint slide index (default: first)
   --zoom F         paint zoom (default: 1)
+  --select-all     paint with every text run selected (selection highlight)
 
 The PNG is the sheet, page, or slide surface at the given zoom, capped at
 2400x1800, on a white background.
@@ -72,6 +76,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CaptureArgs>, String> {
     let mut sheet = None;
     let mut page = None;
     let mut zoom = 1.0_f32;
+    let mut select_all = false;
     let mut file = None;
     let mut i = 0;
     while i < args.len() {
@@ -117,6 +122,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CaptureArgs>, String> {
                     return Err("--zoom must be a positive number".into());
                 }
             }
+            "--select-all" => select_all = true,
             other if other.starts_with('-') => {
                 return Err(format!("unknown flag {other}"));
             }
@@ -134,6 +140,7 @@ pub fn parse_args(args: &[String]) -> Result<Option<CaptureArgs>, String> {
         sheet,
         page,
         zoom,
+        select_all,
         file: file.ok_or("capture needs a document path")?,
     }))
 }
@@ -221,6 +228,7 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
                     list: page_list,
                     images,
                     zoom,
+                    select_all: args.select_all,
                 })
             })
             .map_err(|e| format!("open headless window: {e}"))?;
@@ -247,6 +255,7 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
                     list: page_list,
                     images,
                     zoom,
+                    select_all: args.select_all,
                 })
             })
             .map_err(|e| format!("open headless window: {e}"))?;
@@ -286,6 +295,9 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
                     let view = cx.new(|cx| {
                         let mut view = SheetView::new(list, cx);
                         view.set_zoom(zoom);
+                        if args.select_all {
+                            view.select_all();
+                        }
                         view.set_images(images);
                         view
                     });
@@ -344,6 +356,7 @@ struct CapturePage {
     list: DisplayList,
     images: HashMap<String, Vec<u8>>,
     zoom: f32,
+    select_all: bool,
 }
 
 impl Render for CapturePage {
@@ -356,6 +369,7 @@ impl Render for CapturePage {
             }
         }
         let zoom = self.zoom;
+        let select_all = self.select_all;
         div().size_full().bg(rgb(0xffffff)).child(
             canvas(
                 |_, _, _| (),
@@ -373,6 +387,16 @@ impl Render for CapturePage {
                             window,
                             cx,
                         );
+                        if select_all && let Some(sel) = Selection::all(&list) {
+                            paint_selection(
+                                &list,
+                                sel,
+                                0,
+                                (bounds.origin.x.as_f32(), bounds.origin.y.as_f32()),
+                                zoom,
+                                window,
+                            );
+                        }
                     }
                 },
             )

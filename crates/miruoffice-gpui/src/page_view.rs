@@ -85,6 +85,18 @@ impl PageView {
         self.images.insert(path.into(), image);
     }
 
+    /// Select every text run (the Ctrl+A selection).
+    pub fn select_all(&mut self) {
+        self.selection = Selection::all(&self.display_list);
+    }
+
+    /// The currently selected text, if any.
+    pub fn selected_text(&self) -> Option<String> {
+        self.selection
+            .filter(|sel| !sel.is_empty())
+            .map(|sel| sel.text(&self.display_list, false))
+    }
+
     pub fn zoom(&self) -> f32 {
         self.zoom
     }
