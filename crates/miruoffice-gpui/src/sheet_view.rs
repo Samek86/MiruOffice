@@ -80,7 +80,10 @@ impl SheetView {
             .map(|p| (p.width, p.height))
             .unwrap_or((0.0, 0.0));
         self.scroll_x = self.scroll_x.clamp(0.0, width.max(0.0));
-        self.scroll_y = self.scroll_y.clamp(0.0, height.max(0.0));
+        // Slack below the last row (50 screen px), so it can scroll clear of
+        // a host scrollbar or the sheet tab bar at the bottom edge.
+        let bottom_margin = 50.0 / self.zoom.max(f32::EPSILON);
+        self.scroll_y = self.scroll_y.clamp(0.0, (height + bottom_margin).max(0.0));
     }
 }
 
