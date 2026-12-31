@@ -321,7 +321,14 @@ pub fn draw_text(
             shrink_to_fit(&mut runs, box_rect.width, measurer);
         }
 
-        let can_spill = !wrap
+        // Fill/justify/distributed handle the text inside the cell in
+        // Excel; they never spill into neighbours.
+        let align_spills = !matches!(
+            xf.and_then(|x| x.align_h.as_deref()),
+            Some("fill" | "justify" | "distributed")
+        );
+        let can_spill = align_spills
+            && !wrap
             && !shrink
             && !stacked
             && !rotated
@@ -330,12 +337,7 @@ pub fn draw_text(
             && needed > box_rect.width;
         let clip_rect = if can_spill {
             spill_clip_rect(
-                &SpillCtx {
-                    ws,
-                    grid,
-                    lookup,
-                    formulas,
-                },
+                &SpillCtx { ws, grid, formulas },
                 row,
                 col,
                 rect,
@@ -397,7 +399,6 @@ fn hash_fill(width: f32, font: &FontSpec, measurer: &dyn TextMeasurer) -> String
 struct SpillCtx<'a> {
     ws: &'a Worksheet,
     grid: &'a SheetGrid,
-    lookup: &'a StyleLookup<'a>,
     formulas: &'a FormulaCache,
 }
 
@@ -499,75 +500,23 @@ fn neighbour_blocks_spill(ctx: &SpillCtx<'_>, row: u32, col: u32) -> bool {
     if merge_span(ctx.ws, row, col).is_some() {
         return true;
     }
-    if let Some(cell) = find_cell(ctx.ws, row, col) {
-        let (text, _) = formatted_cell_text(ctx.ws, ctx.lookup, cell, ctx.formulas);
-        if !text.is_empty() {
-            return true;
+    // Excel spills over a neighbour that holds no content, whatever
+    // formatting it carries: a stored cell with only a style index, fill,
+    // border, font or number format (the usual shape of an "empty" cell in
+    // a formatted range, and of a column style) does not block. What does
+    // block is content that merely looks empty: a space or other invisible
+    // text, a formula (including one returning ""), and a value hidden by
+    // the number format or by show_zeros being off. Those all leave a
+    // non-Empty value or a formula on the cell, so test that, not the
+    // formatted display text.
+    match find_cell(ctx.ws, row, col) {
+        Some(cell) => {
+            cell.formula.is_some()
+                || !matches!(cell.value, xlsx_model::CellValue::Empty)
+                || ctx.formulas.get(row, col).is_some()
         }
-        if cell_is_formatted_empty(ctx.ws, ctx.lookup, cell) {
-            return true;
-        }
-    } else if column_style_blocks(ctx.ws, ctx.lookup, col) {
-        return true;
+        None => false,
     }
-    false
-}
-
-fn cell_is_formatted_empty(ws: &Worksheet, lookup: &StyleLookup<'_>, cell: &Cell) -> bool {
-    if cell.style_index.is_some() {
-        return true;
-    }
-    fill_or_border_present(ws, lookup, cell)
-}
-
-fn column_style_blocks(ws: &Worksheet, lookup: &StyleLookup<'_>, col: u32) -> bool {
-    let Some(styles) = lookup.styles else {
-        return false;
-    };
-    let Some(idx) = column_style(ws, col) else {
-        return false;
-    };
-    let Some(xf) = styles.cell_xfs.get(idx as usize) else {
-        return false;
-    };
-    fill_visible(styles.fills.get(xf.fill_id as usize))
-        || border_visible(styles.borders.get(xf.border_id as usize))
-}
-
-fn fill_or_border_present(ws: &Worksheet, lookup: &StyleLookup<'_>, cell: &Cell) -> bool {
-    let Some(styles) = lookup.styles else {
-        return false;
-    };
-    fill_visible(resolved_fill(ws, lookup, cell).or_else(|| {
-        resolved_xf(ws, lookup, cell).and_then(|xf| styles.fills.get(xf.fill_id as usize))
-    })) || border_visible(resolved_border(ws, lookup, cell))
-}
-
-fn fill_visible(fill: Option<&Fill>) -> bool {
-    let Some(fill) = fill else {
-        return false;
-    };
-    if fill.gradient.is_some() {
-        return true;
-    }
-    !matches!(fill.pattern_type.as_str(), "none" | "")
-}
-
-fn border_visible(border: Option<&Border>) -> bool {
-    let Some(border) = border else {
-        return false;
-    };
-    [
-        border.left.as_ref(),
-        border.right.as_ref(),
-        border.top.as_ref(),
-        border.bottom.as_ref(),
-        border.diagonal_up.as_ref(),
-        border.diagonal_down.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|edge| edge.style != "none" && !edge.style.is_empty())
 }
 
 fn for_each_origin_cell(ws: &Worksheet, mut f: impl FnMut(u32, u32, (u32, u32, u32, u32))) {

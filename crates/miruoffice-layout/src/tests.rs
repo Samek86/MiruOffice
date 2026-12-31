@@ -1143,7 +1143,7 @@ fn narrow_number_shows_hashes() {
 }
 
 #[test]
-fn formatted_empty_neighbour_blocks_spill() {
+fn formatted_empty_neighbour_does_not_block_spill() {
     let mut ws = blank_sheet();
     for col in 1..=4 {
         ws.col_widths.insert(col, 6.0);
@@ -1195,10 +1195,150 @@ fn formatted_empty_neighbour_blocks_spill() {
         .into_iter()
         .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
         .expect("clip");
-    let blocker_x = grid.col_left(3);
+    // Excel: formatting alone is not content, so the spill crosses the
+    // styled-but-empty C1 (and the empty B1) instead of clipping at C1.
+    let styled_x = grid.col_left(3);
     assert!(
-        (clip.right() - blocker_x).abs() < 1.0,
-        "formatted empty cell must block spill at {blocker_x}, clip={clip:?}"
+        clip.right() > styled_x + grid.col_width(3) - 1.0,
+        "formatted empty cell must not block spill at {styled_x}, clip={clip:?}"
+    );
+}
+
+#[test]
+fn invisible_content_neighbours_block_spill() {
+    // A space, a formula returning "", and a zero hidden by show_zeros
+    // all look empty but are content in Excel and clip the spill.
+    for (label, blocker, show_zeros) in [
+        ("space", text_cell(1, 2, " "), true),
+        ("full-width space", text_cell(1, 2, "\u{3000}"), true),
+        ("empty text", text_cell(1, 2, ""), true),
+        ("hidden zero", number_cell(1, 2, 0.0), false),
+    ] {
+        let mut ws = blank_sheet();
+        ws.show_zeros = show_zeros;
+        for col in 1..=4 {
+            ws.col_widths.insert(col, 6.0);
+        }
+        ws.rows.push(row_with(
+            1,
+            vec![text_cell(1, 1, "INVISIBLEBLOCKSPILL"), blocker],
+        ));
+        let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+        let list = layout_sheet(&ws, &ApproxMeasurer);
+        let clip = clip_rects(&list)
+            .into_iter()
+            .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+            .expect("clip");
+        assert!(
+            (clip.right() - grid.col_left(2)).abs() < 1.0,
+            "{label} neighbour must block spill, clip={clip:?}"
+        );
+    }
+
+    // Formula with an empty cached result.
+    let mut ws = blank_sheet();
+    for col in 1..=4 {
+        ws.col_widths.insert(col, 6.0);
+    }
+    let mut blocker = text_cell(1, 2, "");
+    blocker.value = CellValue::Empty;
+    blocker.formula = Some("\"\"".into());
+    ws.rows.push(row_with(
+        1,
+        vec![text_cell(1, 1, "FORMULABLOCKSPILLTEXT"), blocker],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let list = layout_sheet(&ws, &ApproxMeasurer);
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    assert!(
+        (clip.right() - grid.col_left(2)).abs() < 1.0,
+        "formula returning empty string must block spill, clip={clip:?}"
+    );
+}
+
+#[test]
+fn style_only_neighbours_and_column_style_do_not_block_spill() {
+    // Neighbours stored with only a style index (border/fill in the xf)
+    // and a column style on a further column: all formatting, no content.
+    let mut ws = blank_sheet();
+    for col in 1..=5 {
+        ws.col_widths.insert(col, 6.0);
+    }
+    ws.col_style_ranges.push(xlsx_model::ColumnStyleRange {
+        min: 4,
+        max: 4,
+        style_index: 1,
+    });
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![
+            xlsx_model::Fill::default(),
+            xlsx_model::Fill {
+                pattern_type: "solid".into(),
+                fg_color: Some("#FFFF00".into()),
+                bg_color: None,
+                gradient: None,
+            },
+        ],
+        borders: vec![
+            xlsx_model::Border::default(),
+            xlsx_model::Border {
+                left: Some(xlsx_model::BorderEdge {
+                    style: "thin".into(),
+                    color: None,
+                }),
+                ..xlsx_model::Border::default()
+            },
+        ],
+        cell_xfs: vec![
+            CellXf::default(),
+            CellXf {
+                fill_id: 1,
+                border_id: 1,
+                ..CellXf::default()
+            },
+        ],
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let styled = |col| {
+        let mut c = text_cell(1, col, "");
+        c.value = CellValue::Empty;
+        c.style_index = Some(1);
+        c
+    };
+    ws.rows.push(row_with(
+        1,
+        vec![
+            text_cell(1, 1, "STYLEONLYSPILLTEXTLONG"),
+            styled(2),
+            styled(3),
+        ],
+    ));
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+            other_sheets: &[],
+        },
+    );
+    let clip = clip_rects(&list)
+        .into_iter()
+        .find(|r| r.origin.x < 1.0 && (r.origin.y - grid.row_top(1)).abs() < 0.1)
+        .expect("clip");
+    assert!(
+        clip.right() > grid.col_left(4),
+        "style-only neighbours must not block spill, clip={clip:?}"
     );
 }
 

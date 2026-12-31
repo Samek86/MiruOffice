@@ -12,7 +12,7 @@ Add/fix to Excel behavior:
 - Right-aligned text spills LEFT into empty cells.
 - Center-aligned spills both sides equally until blocked.
 - Numbers/dates too narrow -> ### (fill cell width), never spill.
-- A neighbour with fill/border/style (formatted empty) blocks spill.
+- A neighbour with fill/border/style only (formatted empty) does NOT block spill (Excel: formatting is not content; corrected 2027-01-01). Space, formula (incl. =""), and hidden values do block.
 - Hidden columns skipped; merged neighbour blocks; wrap/shrink cells
   never spill (already); spill stops at first non-empty (already).
 - Spilled text clipped exactly at blocker edge.
