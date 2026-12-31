@@ -1664,3 +1664,74 @@ fn histogram_xlsx_018_sheet10_uses_formatted_bin_brackets() {
         "xlsx-018 sheet 10 should label bins with #,##0.0 edges, got {texts:?}"
     );
 }
+
+#[test]
+fn huge_formula_range_and_far_extent_stay_fast() {
+    // Regression: SUM over a whole-column-sized range, a conditional
+    // format over A2:Z100000, and a styled cell at row 100000 each used
+    // to freeze the preview for minutes (area x linear scans).
+    let mut ws = blank_sheet();
+    for r in 1..=500u32 {
+        ws.rows
+            .push(row_with(r, vec![number_cell(r, 1, f64::from(r))]));
+    }
+    let mut formula = number_cell(1, 3, 0.0);
+    formula.value = CellValue::Empty;
+    formula.formula = Some("SUM(A1:A1048576)".into());
+    ws.rows[0].cells.push(formula);
+    ws.rows
+        .push(row_with(100_000, vec![text_cell(100_000, 20, "far")]));
+    ws.conditional_formats.push(xlsx_model::ConditionalFormat {
+        sqref: vec![xlsx_model::CellRange {
+            top: 2,
+            left: 1,
+            bottom: 100_000,
+            right: 26,
+        }],
+        rules: vec![xlsx_model::CfRule::ColorScale {
+            stops: vec![
+                xlsx_model::CfStop {
+                    kind: "min".into(),
+                    value: None,
+                    color: "#FF0000".into(),
+                },
+                xlsx_model::CfStop {
+                    kind: "max".into(),
+                    value: None,
+                    color: "#00FF00".into(),
+                },
+            ],
+            priority: 1,
+            active_formula: None,
+            stop_if_true: false,
+        }],
+        first_match: false,
+    });
+    let started = std::time::Instant::now();
+    let (list, _) = layout_sheet_with(&ws, &ApproxMeasurer, LayoutContext::default());
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "layout took {:?}",
+        started.elapsed()
+    );
+    let page = &list.pages[0];
+    // Gridlines are per column/row, not per cell.
+    let lines = page
+        .commands
+        .iter()
+        .filter(|c| matches!(c, DrawCmd::Line { .. }))
+        .count();
+    assert!(lines < 110_000, "gridline commands: {lines}");
+    let texts: Vec<&str> = page
+        .commands
+        .iter()
+        .filter_map(|c| match c {
+            DrawCmd::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&"125250"),
+        "SUM(A1:A1048576) over 1..=500 should draw 125250, got {texts:?}"
+    );
+}

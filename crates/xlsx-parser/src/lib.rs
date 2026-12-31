@@ -1,4 +1,3 @@
-
 use ooxml_common::json_measurement::{serialize_json, serialize_json_string};
 use ooxml_common::resource::HardResourceLimitKind;
 pub(crate) use ooxml_common::retained_package::{read_zip_string, FormatPackage};
@@ -86,6 +85,16 @@ pub fn parse_workbook_native(data: &[u8]) -> Result<String, String> {
 /// Native typed workbook overview through the same parse and resource limits.
 pub fn parse_workbook_model_native(data: &[u8]) -> Result<xlsx_model::Workbook, String> {
     parse_xlsx_inner(data).map(|parsed| parsed.workbook)
+}
+
+/// Workbook overview plus styles and shared strings in one parse, so a
+/// viewer does not parse the package twice (once for JSON styles, once for
+/// the typed model) before it can show the first sheet.
+pub fn parse_workbook_full_native(
+    data: &[u8],
+    max_archive_entry_bytes: Option<u64>,
+) -> Result<xlsx_model::ParsedWorkbook, String> {
+    parse_xlsx_inner_with_limits(data, max_archive_entry_bytes, None)
 }
 
 /// Parse the workbook and project every sheet to GitHub-flavoured markdown:

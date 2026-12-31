@@ -5,12 +5,11 @@
 //! carry a cached value keep it. TODAY/NOW read the system clock and are
 //! therefore volatile.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use xlsx_model::{Cell, CellValue, SharedString, Worksheet};
 
-use crate::cf::find_cell;
 use crate::numfmt::format_number;
 
 /// Computed result for a formula cell whose cache was empty.
@@ -56,16 +55,7 @@ pub fn evaluate_missing(
     others: &[&Worksheet],
     shared: &[SharedString],
 ) -> FormulaCache {
-    let mut engine = Engine {
-        current: ws,
-        others,
-        shared,
-        date1904: ws.date1904,
-        cache: BTreeMap::new(),
-        visiting: BTreeSet::new(),
-        notes: Vec::new(),
-        cycles: BTreeSet::new(),
-    };
+    let mut engine = Engine::new(ws, others, shared);
     engine.run();
     FormulaCache {
         values: engine
@@ -92,16 +82,7 @@ pub fn evaluate_formula(
     row: u32,
     col: u32,
 ) -> FormulaValue {
-    let mut engine = Engine {
-        current: ws,
-        others,
-        shared,
-        date1904: ws.date1904,
-        cache: BTreeMap::new(),
-        visiting: BTreeSet::new(),
-        notes: Vec::new(),
-        cycles: BTreeSet::new(),
-    };
+    let mut engine = Engine::new(ws, others, shared);
     engine.eval_formula_at(formula, &ws.name, row, col)
 }
 
@@ -114,26 +95,56 @@ struct Engine<'a> {
     visiting: BTreeSet<(String, u32, u32)>,
     notes: Vec<String>,
     cycles: BTreeSet<(String, u32, u32)>,
+    /// Stored cells by (sheet, row, col). Looking a cell up by scanning
+    /// every row made a range like SUM(A1:A1048576) quadratic in the
+    /// sheet's row count and froze the preview.
+    cells: HashMap<(String, u32, u32), &'a Cell>,
+    /// Last stored row/col per sheet, to clamp range materialisation:
+    /// cells past the stored extent are empty by definition.
+    extent: HashMap<String, (u32, u32)>,
 }
 
 impl<'a> Engine<'a> {
+    fn new(
+        current: &'a Worksheet,
+        others: &'a [&'a Worksheet],
+        shared: &'a [SharedString],
+    ) -> Self {
+        let mut cells = HashMap::new();
+        let mut extent: HashMap<String, (u32, u32)> = HashMap::new();
+        for ws in std::iter::once(current).chain(others.iter().copied()) {
+            let key = ws.name.to_ascii_lowercase();
+            let entry = extent.entry(key.clone()).or_insert((0, 0));
+            for row in &ws.rows {
+                for cell in &row.cells {
+                    entry.0 = entry.0.max(cell.row);
+                    entry.1 = entry.1.max(cell.col);
+                    cells.insert((key.clone(), cell.row, cell.col), cell);
+                }
+            }
+        }
+        Self {
+            current,
+            others,
+            shared,
+            date1904: current.date1904,
+            cache: BTreeMap::new(),
+            visiting: BTreeSet::new(),
+            notes: Vec::new(),
+            cycles: BTreeSet::new(),
+            cells,
+            extent,
+        }
+    }
+
     fn run(&mut self) {
+        // Only the shown sheet's formulas are jobs; sibling formulas are
+        // evaluated on demand through cell_value when referenced.
+        // Dependencies recurse, so one pass settles forward references.
         let mut jobs: Vec<(String, u32, u32, String)> = Vec::new();
         self.collect_jobs(self.current, &mut jobs);
-        for sheet in self.others {
-            self.collect_jobs(sheet, &mut jobs);
-        }
-        // Iterate until values stop changing so forward refs settle; a
-        // remaining cycle is written as 0.
-        for _ in 0..jobs.len().saturating_add(2) {
-            let before = self.cache.clone();
-            for (sheet, row, col, formula) in &jobs {
-                let value = self.eval_formula_at(formula, sheet, *row, *col);
-                self.cache.insert((sheet.clone(), *row, *col), value);
-            }
-            if self.cache == before {
-                break;
-            }
+        for (sheet, row, col, formula) in &jobs {
+            self.eval_formula_at(formula, sheet, *row, *col);
         }
         if !self.cycles.is_empty() {
             for key in self.cycles.clone() {
@@ -195,7 +206,12 @@ impl<'a> Engine<'a> {
         if row == 0 || col == 0 || row > 1_048_576 || col > 16_384 {
             return FormulaValue::error("#REF!");
         }
-        let Some(cell) = find_cell(ws, row, col) else {
+        let _ = ws;
+        let Some(cell) = self
+            .cells
+            .get(&(sheet.to_ascii_lowercase(), row, col))
+            .copied()
+        else {
             return FormulaValue::Empty;
         };
         if needs_eval(cell)
@@ -1118,10 +1134,21 @@ impl<'a> Engine<'a> {
 
     fn range_grid_of(&mut self, range: &RangeRef, sheet: &str) -> Vec<Vec<FormulaValue>> {
         let target = range.sheet.as_deref().unwrap_or(sheet);
+        // Clamp to the stored extent: past it every cell is empty, and
+        // materialising e.g. A1:A1048576 cell by cell froze the preview.
+        // Positions inside the extent keep their indices, so VLOOKUP /
+        // INDEX / MATCH results are unchanged.
+        let (max_row, max_col) = self
+            .extent
+            .get(&target.to_ascii_lowercase())
+            .copied()
+            .unwrap_or((0, 0));
+        let bottom = range.bottom.min(max_row.max(range.top));
+        let right = range.right.min(max_col.max(range.left));
         let mut grid = Vec::new();
-        for r in range.top..=range.bottom {
+        for r in range.top..=bottom {
             let mut line = Vec::new();
-            for c in range.left..=range.right {
+            for c in range.left..=right {
                 line.push(self.cell_value(target, r, c));
             }
             grid.push(line);

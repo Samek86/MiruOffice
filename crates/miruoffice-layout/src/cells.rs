@@ -33,20 +33,33 @@ pub fn draw_gridlines_extent(
     if !ws.show_gridlines {
         return;
     }
+    // One line per column/row, split only where a merge interior crosses
+    // it. Emitting a segment per cell (and scanning every merge per cell)
+    // made a sheet whose used extent reaches far rows/columns produce
+    // millions of commands and freeze the preview.
     let width = grid.col_left_or_default(max_col) + grid.col_width_or_default(max_col);
     let height = grid.sheet_size().1;
+    let rows = max_row.min(grid.max_row);
+
+    // Vertical edges crossed by a merge interior: col -> row intervals.
+    let mut v_gaps: std::collections::BTreeMap<u32, Vec<(u32, u32)>> =
+        std::collections::BTreeMap::new();
+    let mut h_gaps: std::collections::BTreeMap<u32, Vec<(u32, u32)>> =
+        std::collections::BTreeMap::new();
+    for m in &ws.merge_cells {
+        for col in (m.left + 1)..=m.right.min(max_col) {
+            v_gaps.entry(col).or_default().push((m.top, m.bottom));
+        }
+        for row in (m.top + 1)..=m.bottom.min(rows) {
+            h_gaps.entry(row).or_default().push((m.left, m.right));
+        }
+    }
 
     for col in 1..=max_col {
         let x = grid.col_left_or_default(col);
-        for row in 1..=max_row.min(grid.max_row) {
-            if merge_covers_vertical_edge(ws, row, col) {
-                continue;
-            }
-            let y0 = grid.row_top(row);
-            let y1 = y0 + grid.row_height(row);
-            if y1 <= y0 {
-                continue;
-            }
+        for (y0, y1) in segments(1, rows, v_gaps.get(&col), |r| {
+            (grid.row_top(r), grid.row_top(r) + grid.row_height(r))
+        }) {
             cmds.push(DrawCmd::Line {
                 from: Point { x, y: y0 },
                 to: Point { x, y: y1 },
@@ -55,27 +68,23 @@ pub fn draw_gridlines_extent(
             });
         }
     }
-    let right = width;
     cmds.push(DrawCmd::Line {
-        from: Point { x: right, y: 0.0 },
+        from: Point { x: width, y: 0.0 },
         to: Point {
-            x: right,
+            x: width,
             y: height,
         },
         color: GRIDLINE,
         width: 0.5,
     });
-    for row in 1..=max_row.min(grid.max_row) {
+    for row in 1..=rows {
         let y = grid.row_top(row);
-        for col in 1..=max_col {
-            if merge_covers_horizontal_edge(ws, row, col) {
-                continue;
-            }
-            let x0 = grid.col_left_or_default(col);
-            let x1 = x0 + grid.col_width_or_default(col);
-            if x1 <= x0 {
-                continue;
-            }
+        for (x0, x1) in segments(1, max_col, h_gaps.get(&row), |c| {
+            (
+                grid.col_left_or_default(c),
+                grid.col_left_or_default(c) + grid.col_width_or_default(c),
+            )
+        }) {
             cmds.push(DrawCmd::Line {
                 from: Point { x: x0, y },
                 to: Point { x: x1, y },
@@ -95,24 +104,49 @@ pub fn draw_gridlines_extent(
     });
 }
 
-fn merge_covers_vertical_edge(ws: &Worksheet, row: u32, col: u32) -> bool {
-    // Vertical line on the left of `col` is internal when a merge spans col-1 and col.
-    if col <= 1 {
-        return false;
+/// Visible spans of `[first, last]` (in cell units, mapped to points by
+/// `span`) with the gap intervals removed. Adjacent cells merge into one
+/// segment; zero-height/width cells contribute nothing.
+fn segments(
+    first: u32,
+    last: u32,
+    gaps: Option<&Vec<(u32, u32)>>,
+    span: impl Fn(u32) -> (f32, f32),
+) -> Vec<(f32, f32)> {
+    if last < first {
+        return Vec::new();
     }
-    ws.merge_cells
-        .iter()
-        .any(|m| row >= m.top && row <= m.bottom && m.left < col && m.right >= col)
-}
-
-fn merge_covers_horizontal_edge(ws: &Worksheet, row: u32, col: u32) -> bool {
-    // Horizontal line on the top of `row` is internal when a merge spans row-1 and row.
-    if row <= 1 {
-        return false;
+    let mut blocked: Vec<(u32, u32)> = gaps.cloned().unwrap_or_default();
+    blocked.sort_unstable();
+    let mut out: Vec<(f32, f32)> = Vec::new();
+    let mut cursor = first;
+    let push_run = |from: u32, to: u32, out: &mut Vec<(f32, f32)>| {
+        if from > to {
+            return;
+        }
+        let (a, _) = span(from);
+        let (_, b) = span(to);
+        if b > a {
+            out.push((a, b));
+        }
+    };
+    for (gap_top, gap_bottom) in blocked {
+        if gap_bottom < cursor {
+            continue;
+        }
+        if gap_top > last {
+            break;
+        }
+        if gap_top > cursor {
+            push_run(cursor, (gap_top - 1).min(last), &mut out);
+        }
+        cursor = cursor.max(gap_bottom.saturating_add(1));
+        if cursor > last {
+            return out;
+        }
     }
-    ws.merge_cells
-        .iter()
-        .any(|m| col >= m.left && col <= m.right && m.top < row && m.bottom >= row)
+    push_run(cursor, last, &mut out);
+    out
 }
 
 pub fn draw_fills(
@@ -122,12 +156,11 @@ pub fn draw_fills(
     lookup: &StyleLookup<'_>,
     cf: &std::collections::BTreeMap<(u32, u32), CfPaint>,
 ) {
-    for_each_origin_cell(ws, |row, col, rect_rows| {
+    for_each_origin_cell(ws, |row, col, cell, rect_rows| {
         let rect = grid.range_rect(rect_rows.0, rect_rows.1, rect_rows.2, rect_rows.3);
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let cell = find_cell(ws, row, col);
         if let Some(fill) = cell.and_then(|c| resolved_fill(ws, lookup, c)) {
             paint_fill(cmds, rect, fill);
         }
@@ -146,12 +179,12 @@ pub fn draw_borders(
     grid: &SheetGrid,
     lookup: &StyleLookup<'_>,
 ) {
-    for_each_origin_cell(ws, |row, col, rect_rows| {
+    for_each_origin_cell(ws, |_row, _col, cell, rect_rows| {
         let rect = grid.range_rect(rect_rows.0, rect_rows.1, rect_rows.2, rect_rows.3);
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
         }
-        let Some(cell) = find_cell(ws, row, col) else {
+        let Some(cell) = cell else {
             return;
         };
         let Some(border) = resolved_border(ws, lookup, cell) else {
@@ -239,7 +272,7 @@ pub fn draw_text(
     let hyperlinks: std::collections::BTreeSet<(u32, u32)> =
         ws.hyperlinks.iter().map(|h| (h.row, h.col)).collect();
 
-    for_each_origin_cell(ws, |row, col, span| {
+    for_each_origin_cell(ws, |row, col, cell, span| {
         let rect = grid.range_rect(span.0, span.1, span.2, span.3);
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return;
@@ -247,7 +280,7 @@ pub fn draw_text(
         if cf.get(&(row, col)).is_some_and(|p| p.hide_value) {
             return;
         }
-        let Some(cell) = find_cell(ws, row, col) else {
+        let Some(cell) = cell else {
             return;
         };
         let (mut text, rich) = formatted_cell_text(ws, lookup, cell, formulas);
@@ -519,16 +552,20 @@ fn neighbour_blocks_spill(ctx: &SpillCtx<'_>, row: u32, col: u32) -> bool {
     }
 }
 
-fn for_each_origin_cell(ws: &Worksheet, mut f: impl FnMut(u32, u32, (u32, u32, u32, u32))) {
-    let covered = merge_cover(ws);
+fn for_each_origin_cell(
+    ws: &Worksheet,
+    mut f: impl FnMut(u32, u32, Option<&Cell>, (u32, u32, u32, u32)),
+) {
+    // No merge-area expansion: a merge spanning a huge rectangle used to
+    // materialise every covered coordinate, three times per layout.
     for row in &ws.rows {
         for cell in &row.cells {
-            if covered.contains(&(cell.row, cell.col)) {
-                continue;
-            }
             let span = merge_span(ws, cell.row, cell.col)
                 .unwrap_or((cell.row, cell.col, cell.row, cell.col));
-            f(cell.row, cell.col, span);
+            if span.0 != cell.row || span.1 != cell.col {
+                continue;
+            }
+            f(cell.row, cell.col, Some(cell), span);
         }
     }
     // Merged origins that have no stored cell still need fill/border from the origin.
@@ -537,24 +574,11 @@ fn for_each_origin_cell(ws: &Worksheet, mut f: impl FnMut(u32, u32, (u32, u32, u
             f(
                 merge.top,
                 merge.left,
+                None,
                 (merge.top, merge.left, merge.bottom, merge.right),
             );
         }
     }
-}
-
-fn merge_cover(ws: &Worksheet) -> std::collections::BTreeSet<(u32, u32)> {
-    let mut set = std::collections::BTreeSet::new();
-    for merge in &ws.merge_cells {
-        for row in merge.top..=merge.bottom {
-            for col in merge.left..=merge.right {
-                if row != merge.top || col != merge.left {
-                    set.insert((row, col));
-                }
-            }
-        }
-    }
-    set
 }
 
 pub fn merge_span(ws: &Worksheet, row: u32, col: u32) -> Option<(u32, u32, u32, u32)> {

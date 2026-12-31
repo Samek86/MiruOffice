@@ -1,7 +1,6 @@
 //! Standalone MiruOffice viewer. Painting lives in `miruoffice-gpui`.
 
 mod capture;
-mod styles_json;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -16,8 +15,6 @@ use miruoffice_core::Format;
 use miruoffice_gpui::{GpuiMeasurer, PageView, SheetTab, SheetTabBar, SheetView, SlideView};
 use miruoffice_layout::{LayoutContext, layout_document, layout_presentation, layout_sheet_with};
 use xlsx_model::{SharedString as XlsxSharedString, SheetVisibility, Styles, Worksheet};
-
-use styles_json::{shared_strings_from_json, styles_from_json};
 
 struct PendingSheet {
     index: usize,
@@ -289,7 +286,7 @@ impl Viewer {
         let measurer = GpuiMeasurer::from_window(window.text_system().clone());
         let styles = self.styles.as_ref();
         let others = if let Some(bytes) = self.workbook_bytes.as_deref() {
-            parse_sibling_sheets(bytes, &self.sheets, pending.index)
+            parse_sibling_sheets(bytes, &self.sheets, pending.index, &pending.worksheet)
         } else {
             Vec::new()
         };
@@ -471,21 +468,34 @@ pub(crate) struct LoadedWorkbook {
     images: HashMap<String, Vec<u8>>,
 }
 
-/// Parse every sheet except `current` so layout can resolve `Sheet2!A1` formulas.
-///
-/// Capture does the same with `xlsx_parser::parse_sheet_model_native`. The
-/// viewer uses `parse_sheet_with_images` so legacy `.xls` siblings parse too.
+/// Parse only the sheets uncached cross-sheet formulas name, so layout
+/// can resolve `Sheet2!A1` without parsing the whole workbook first.
 fn parse_sibling_sheets(
     bytes: &[u8],
     sheets: &[(u32, String, Option<String>)],
     current: usize,
+    worksheet: &Worksheet,
 ) -> Vec<Worksheet> {
     let mut others = Vec::new();
-    for (index, (sheet_index, name, _)) in sheets.iter().enumerate() {
-        if index == current {
+    let mut wanted = miruoffice_gpui::referenced_sheets(worksheet);
+    let mut done: Vec<String> = sheets
+        .get(current)
+        .map(|(_, name, _)| vec![name.to_ascii_lowercase()])
+        .unwrap_or_default();
+    while let Some(next) = wanted.pop() {
+        let key = next.to_ascii_lowercase();
+        if done.contains(&key) {
             continue;
         }
+        done.push(key);
+        let Some((sheet_index, name, _)) = sheets
+            .iter()
+            .find(|(_, sheet_name, _)| sheet_name.eq_ignore_ascii_case(&next))
+        else {
+            continue;
+        };
         if let Ok((sheet, _)) = parse_sheet_with_images(bytes, *sheet_index, name) {
+            wanted.extend(miruoffice_gpui::referenced_sheets(&sheet));
             others.push(sheet);
         }
     }
@@ -726,17 +736,8 @@ fn load_workbook_inner(
         if matches!(Format::from_extension(&ext), Some(Format::Xls)) {
             parse_legacy_workbook(&bytes)?
         } else {
-            let json = xlsx_parser::parse_xlsx(&bytes, None, None)?;
-            let value: serde_json::Value =
-                serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-            let workbook = xlsx_parser::parse_workbook_model_native(&bytes)?;
-            let styles = styles_from_json(value.get("styles").unwrap_or(&serde_json::Value::Null));
-            let shared_strings = shared_strings_from_json(
-                value
-                    .get("sharedStrings")
-                    .unwrap_or(&serde_json::Value::Null),
-            );
-            (workbook, styles, shared_strings)
+            let parsed = xlsx_parser::parse_workbook_full_native(&bytes, None)?;
+            (parsed.workbook, parsed.styles, parsed.shared_strings)
         };
     let mut sheets = Vec::new();
     let mut first_visible = 0;

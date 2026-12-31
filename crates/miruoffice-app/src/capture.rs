@@ -263,12 +263,30 @@ fn capture_offscreen(args: &CaptureArgs) -> Result<(), String> {
     } else {
         let loaded = load_workbook_sheet(&args.file, args.sheet)?;
         let current = args.sheet.unwrap_or(1).saturating_sub(1);
+        // Only sheets named by uncached cross-sheet formulas, as in the
+        // embedded loader; parsing every sibling froze many-sheet books.
         let mut others = Vec::new();
-        for (index, name, _) in &loaded.sheets {
-            if *index as usize == current {
+        let mut wanted = miruoffice_gpui::referenced_sheets(&loaded.worksheet);
+        let mut done: Vec<String> = loaded
+            .sheets
+            .get(current)
+            .map(|(_, name, _)| vec![name.to_ascii_lowercase()])
+            .unwrap_or_default();
+        while let Some(next) = wanted.pop() {
+            let key = next.to_ascii_lowercase();
+            if done.contains(&key) {
                 continue;
             }
+            done.push(key);
+            let Some((index, name, _)) = loaded
+                .sheets
+                .iter()
+                .find(|(_, sheet_name, _)| sheet_name.eq_ignore_ascii_case(&next))
+            else {
+                continue;
+            };
             if let Ok(sheet) = xlsx_parser::parse_sheet_model_native(&loaded.bytes, *index, name) {
+                wanted.extend(miruoffice_gpui::referenced_sheets(&sheet));
                 others.push(sheet);
             }
         }

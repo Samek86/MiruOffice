@@ -37,33 +37,60 @@ pub fn evaluate_cf(
     let mut stopped: std::collections::BTreeSet<(u32, u32)> = std::collections::BTreeSet::new();
 
     for (rule, range, first_match) in rules {
-        for row in range.top..=range.bottom {
-            for col in range.left..=range.right {
-                if stopped.contains(&(row, col)) {
+        // Range statistics once per rule, not once per cell: recomputing
+        // min/max (or re-sorting for Top10) for every cell in a large
+        // sqref froze the preview.
+        let stats = RuleStats::compute(ws, shared, rule, range);
+        // A sqref can cover far more cells than the sheet stores
+        // (A2:Z100000 on a template). Walking the whole rectangle with a
+        // linear find_cell per coordinate is quadratic; past a modest
+        // area only stored cells can paint visibly anyway.
+        let area = u64::from(range.bottom.saturating_sub(range.top) + 1)
+            * u64::from(range.right.saturating_sub(range.left) + 1);
+        let mut targets: Vec<(u32, u32, Option<&Cell>)> = Vec::new();
+        if area <= 200_000 {
+            for row in range.top..=range.bottom {
+                for col in range.left..=range.right {
+                    targets.push((row, col, find_cell(ws, row, col)));
+                }
+            }
+        } else {
+            for row in &ws.rows {
+                if row.index < range.top || row.index > range.bottom {
                     continue;
                 }
-                if first_match && out.contains_key(&(row, col)) {
-                    continue;
-                }
-                let cell = find_cell(ws, row, col);
-                if let Some(paint) = apply_rule(
-                    &CfCtx {
-                        ws,
-                        grid,
-                        dxfs,
-                        shared,
-                    },
-                    rule,
-                    range,
-                    row,
-                    col,
-                    cell,
-                ) {
-                    let entry = out.entry((row, col)).or_default();
-                    merge_paint(entry, paint);
-                    if rule_stop(rule) {
-                        stopped.insert((row, col));
+                for cell in &row.cells {
+                    if cell.col >= range.left && cell.col <= range.right {
+                        targets.push((cell.row, cell.col, Some(cell)));
                     }
+                }
+            }
+        }
+        for (row, col, cell) in targets {
+            if stopped.contains(&(row, col)) {
+                continue;
+            }
+            if first_match && out.contains_key(&(row, col)) {
+                continue;
+            }
+            if let Some(paint) = apply_rule(
+                &CfCtx {
+                    ws,
+                    grid,
+                    dxfs,
+                    shared,
+                },
+                rule,
+                range,
+                &stats,
+                row,
+                col,
+                cell,
+            ) {
+                let entry = out.entry((row, col)).or_default();
+                merge_paint(entry, paint);
+                if rule_stop(rule) {
+                    stopped.insert((row, col));
                 }
             }
         }
@@ -96,10 +123,66 @@ struct CfCtx<'a> {
     shared: &'a [SharedString],
 }
 
+struct RuleStats {
+    minmax: (f64, f64),
+    top10_threshold: Option<(bool, f64)>,
+}
+
+impl RuleStats {
+    fn compute(ws: &Worksheet, shared: &[SharedString], rule: &CfRule, range: &CellRange) -> Self {
+        let minmax = range_minmax(ws, shared, range);
+        let top10_threshold = match rule {
+            CfRule::Top10 {
+                top, percent, rank, ..
+            } => {
+                let mut vals = Vec::new();
+                for row in &ws.rows {
+                    if row.index < range.top || row.index > range.bottom {
+                        continue;
+                    }
+                    for cell in &row.cells {
+                        if cell.col < range.left || cell.col > range.right {
+                            continue;
+                        }
+                        if let Some(v) = numeric_cell(Some(cell), shared) {
+                            vals.push(v);
+                        }
+                    }
+                }
+                if vals.is_empty() {
+                    None
+                } else {
+                    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let mut n = if *percent {
+                        ((vals.len() as f64) * f64::from(*rank) / 100.0).ceil() as usize
+                    } else {
+                        *rank as usize
+                    };
+                    n = n.clamp(1, vals.len());
+                    Some((
+                        *top,
+                        if *top {
+                            vals[vals.len() - n]
+                        } else {
+                            vals[n - 1]
+                        },
+                    ))
+                }
+            }
+            _ => None,
+        };
+        Self {
+            minmax,
+            top10_threshold,
+        }
+    }
+}
+
 fn apply_rule(
     ctx: &CfCtx<'_>,
     rule: &CfRule,
     range: &CellRange,
+    stats: &RuleStats,
     row: u32,
     col: u32,
     cell: Option<&Cell>,
@@ -134,7 +217,7 @@ fn apply_rule(
         }
         CfRule::ColorScale { stops, .. } => {
             let value = numeric_cell(cell, shared)?;
-            let (min, max) = range_minmax(ws, shared, range);
+            let (min, max) = stats.minmax;
             let t = if (max - min).abs() < f64::EPSILON {
                 0.5
             } else {
@@ -154,7 +237,7 @@ fn apply_rule(
             ..
         } => {
             let value = numeric_cell(cell, shared)?;
-            let (rmin, rmax) = range_minmax(ws, shared, range);
+            let (rmin, rmax) = stats.minmax;
             let lo = cf_bound(min, rmin, rmax);
             let hi = cf_bound(max, rmin, rmax);
             let t = if (hi - lo).abs() < f64::EPSILON {
@@ -189,7 +272,7 @@ fn apply_rule(
             ..
         } => {
             let value = numeric_cell(cell, shared)?;
-            let (rmin, rmax) = range_minmax(ws, shared, range);
+            let (rmin, rmax) = stats.minmax;
             let idx = icon_index(value, cfvos, rmin, rmax, *reverse);
             let rect = grid.cell_rect(row, col);
             let size = (rect.height * 0.6).min(10.0);
@@ -217,7 +300,15 @@ fn apply_rule(
             ..
         } => {
             let value = numeric_cell(cell, shared)?;
-            if top10_match(ws, shared, range, value, *top, *percent, *rank) {
+            let _ = (top, percent, rank);
+            let matched = stats.top10_threshold.is_some_and(|(is_top, threshold)| {
+                if is_top {
+                    value >= threshold
+                } else {
+                    value <= threshold
+                }
+            });
+            if matched {
                 Some(dxf_paint(dxfs, *dxf_id))
             } else {
                 None
@@ -472,40 +563,6 @@ fn col_index_letters(mut col: u32) -> String {
         col = (col - 1) / 26;
     }
     out
-}
-
-fn top10_match(
-    ws: &Worksheet,
-    shared: &[SharedString],
-    range: &CellRange,
-    value: f64,
-    top: bool,
-    percent: bool,
-    rank: u32,
-) -> bool {
-    let mut vals = Vec::new();
-    for r in range.top..=range.bottom {
-        for c in range.left..=range.right {
-            if let Some(v) = numeric_cell(find_cell(ws, r, c), shared) {
-                vals.push(v);
-            }
-        }
-    }
-    if vals.is_empty() {
-        return false;
-    }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut n = if percent {
-        ((vals.len() as f64) * f64::from(rank) / 100.0).ceil() as usize
-    } else {
-        rank as usize
-    };
-    n = n.clamp(1, vals.len());
-    if top {
-        value >= vals[vals.len() - n]
-    } else {
-        value <= vals[n - 1]
-    }
 }
 
 fn eval_simple_compare(

@@ -8,9 +8,7 @@ use miruoffice_core::{
     Container, DrawCmd, Format, MAX_FILE_BYTES, MAX_PART_BYTES, sniff_container,
 };
 use miruoffice_layout::{ApproxMeasurer, layout_document, layout_presentation};
-use xlsx_model::{SharedString, SheetVisibility, Styles, Worksheet};
-
-use crate::styles_json::{shared_strings_from_json, styles_from_json};
+use xlsx_model::{CellValue, SharedString, SheetVisibility, Styles, Worksheet};
 
 /// Detect a supported format from the file name and the leading bytes.
 pub fn detect_format(file_name: &str, bytes: &[u8]) -> Result<Format, String> {
@@ -116,16 +114,8 @@ fn parse_workbook(bytes: Vec<u8>, format: Format) -> Result<ParsedWorkbook, Stri
     let (workbook, styles, shared_strings) = if format.is_legacy() {
         parse_legacy_workbook(&bytes)?
     } else {
-        let json = xlsx_parser::parse_xlsx(&bytes, Some(MAX_PART_BYTES), None)?;
-        let value: serde_json::Value = serde_json::from_slice(&json).map_err(|e| e.to_string())?;
-        let workbook = xlsx_parser::parse_workbook_model_native(&bytes)?;
-        let styles = styles_from_json(value.get("styles").unwrap_or(&serde_json::Value::Null));
-        let shared_strings = shared_strings_from_json(
-            value
-                .get("sharedStrings")
-                .unwrap_or(&serde_json::Value::Null),
-        );
-        (workbook, styles, shared_strings)
+        let parsed = xlsx_parser::parse_workbook_full_native(&bytes, Some(MAX_PART_BYTES))?;
+        (parsed.workbook, parsed.styles, parsed.shared_strings)
     };
     let mut sheets = Vec::new();
     let mut first_visible = 0;
@@ -167,12 +157,29 @@ fn parse_sheet_inner(
         .cloned()
         .ok_or_else(|| "sheet missing".to_string())?;
     let (worksheet, images) = parse_sheet_with_images(bytes, sheet_index, &name)?;
-    let mut siblings = Vec::new();
-    for (i, (other_index, other_name, _)) in sheets.iter().enumerate() {
-        if i == index {
+    // Sibling sheets exist only so cross-sheet formulas without a cached
+    // value can resolve. Parsing every sheet up front made a many-sheet
+    // workbook take minutes to preview (each sibling parse reopens the
+    // package and reloads styles/shared strings), so parse only the
+    // sheets those formulas actually name, following references
+    // transitively.
+    let mut siblings: Vec<Worksheet> = Vec::new();
+    let mut wanted: Vec<String> = referenced_sheets(&worksheet);
+    let mut done: Vec<String> = vec![name.to_ascii_lowercase()];
+    while let Some(next) = wanted.pop() {
+        let key = next.to_ascii_lowercase();
+        if done.contains(&key) {
             continue;
         }
+        done.push(key);
+        let Some((other_index, other_name, _)) = sheets
+            .iter()
+            .find(|(_, sheet_name, _)| sheet_name.eq_ignore_ascii_case(&next))
+        else {
+            continue;
+        };
         if let Ok((sheet, _)) = parse_sheet_with_images(bytes, *other_index, other_name) {
+            wanted.extend(referenced_sheets(&sheet));
             siblings.push(sheet);
         }
     }
@@ -182,6 +189,75 @@ fn parse_sheet_inner(
         images,
         siblings,
     })
+}
+
+/// Sheet names named by formulas that layout will have to evaluate
+/// (a formula whose cached value is empty). Cached formulas never reach
+/// the formula engine, so their references need no sibling sheet.
+pub fn referenced_sheets(ws: &Worksheet) -> Vec<String> {
+    let mut names = Vec::new();
+    for row in &ws.rows {
+        for cell in &row.cells {
+            if !matches!(cell.value, CellValue::Empty) {
+                continue;
+            }
+            let Some(formula) = cell.formula.as_deref() else {
+                continue;
+            };
+            let chars: Vec<char> = formula.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    i += 1;
+                    while i < chars.len() && chars[i] != '"' {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    let mut name = String::new();
+                    i += 1;
+                    while i < chars.len() {
+                        if chars[i] == '\'' {
+                            if chars.get(i + 1) == Some(&'\'') {
+                                name.push('\'');
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            break;
+                        }
+                        name.push(chars[i]);
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&'!') && !name.is_empty() {
+                        names.push(name);
+                    }
+                    continue;
+                }
+                if chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '.' {
+                    let start = i;
+                    while i < chars.len()
+                        && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '$'))
+                    {
+                        i += 1;
+                    }
+                    if chars.get(i) == Some(&'!') {
+                        let name: String = chars[start..i].iter().collect();
+                        // A1-style refs and function names are not sheets;
+                        // a sheet name here is whatever precedes '!'.
+                        if !name.is_empty() {
+                            names.push(name);
+                        }
+                    }
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    names
 }
 
 fn parse_sheet_with_images(

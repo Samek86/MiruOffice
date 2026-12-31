@@ -98,9 +98,9 @@ mod paint;
 mod selection;
 mod sheet_view;
 mod slide_view;
-mod styles_json;
 mod tabs;
 
+pub use load::referenced_sheets;
 pub use measure::GpuiMeasurer;
 pub use office_view::{OfficeView, open_document, open_document_embedded};
 pub use page_view::PageView;
