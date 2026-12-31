@@ -19,6 +19,12 @@ use crate::selection::{
 
 const BACKDROP: u32 = 0x2b2b2b;
 const COUNTER: u32 = 0xf0f0f0;
+/// Embedded in a host's preview pane or Quick Look the letterbox is a light
+/// page backdrop, not black bars: the frame there is rarely the slide's
+/// shape, and a dark band above and below a white slide reads as a defect.
+const EMBEDDED_BACKDROP: u32 = 0xededed;
+const EMBEDDED_COUNTER: u32 = 0x555555;
+const SLIDE_EDGE: u32 = 0xc9c9c9;
 
 /// Interactive slide surface. Shows one slide fitted to the window, with
 /// keyboard / click navigation and optional Ctrl+wheel zoom.
@@ -33,6 +39,7 @@ pub struct SlideView {
     selection: Option<Selection>,
     selecting: bool,
     auto_focus: bool,
+    embedded: bool,
     wheel_accum: f32,
     press: Option<(f32, f32)>,
     /// The press landed off any text, so a plain click there may advance.
@@ -51,6 +58,7 @@ impl SlideView {
             selection: None,
             selecting: false,
             auto_focus: true,
+            embedded: false,
             wheel_accum: 0.0,
             press: None,
             press_missed_text: false,
@@ -111,6 +119,13 @@ impl SlideView {
         self.auto_focus = auto_focus;
     }
 
+    /// Embedded in a host's preview: the letterbox around the slide is a
+    /// light page backdrop with an edge on the slide, instead of the
+    /// standalone viewer's dark stage.
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
+    }
+
     pub fn slide_index(&self) -> usize {
         self.index
     }
@@ -166,12 +181,18 @@ impl Render for SlideView {
         let bounds_cell = self.bounds.clone();
         let count = list.pages.len().max(1);
         let counter = format!("{} / {}", index + 1, count);
+        let embedded = self.embedded;
+        let backdrop = if embedded {
+            EMBEDDED_BACKDROP
+        } else {
+            BACKDROP
+        };
         div()
             .id("slide-view")
             .track_focus(&self.focus)
             .relative()
             .size_full()
-            .bg(rgb(BACKDROP))
+            .bg(rgb(backdrop))
             .overflow_hidden()
             .cursor_text()
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
@@ -316,7 +337,7 @@ impl Render for SlideView {
                         )));
                     },
                     move |bounds, _, window, cx| {
-                        window.paint_quad(fill(bounds, rgb(BACKDROP)));
+                        window.paint_quad(fill(bounds, rgb(backdrop)));
                         let Some(page) = list.pages.get(index) else {
                             return;
                         };
@@ -331,6 +352,17 @@ impl Render for SlideView {
                             origin: point(x, y),
                             size: size(px(draw_w), px(draw_h)),
                         };
+                        if embedded {
+                            // The slide's edge against the light backdrop, so a
+                            // white slide still reads as one page.
+                            window.paint_quad(fill(
+                                gpui::Bounds {
+                                    origin: point(x - px(1.0), y - px(1.0)),
+                                    size: size(px(draw_w + 2.0), px(draw_h + 2.0)),
+                                },
+                                rgb(SLIDE_EDGE),
+                            ));
+                        }
                         paint_page(
                             crate::paint::PaintPage {
                                 page,
@@ -364,7 +396,7 @@ impl Render for SlideView {
                     .right_2()
                     .px_2()
                     .py_1()
-                    .text_color(rgb(COUNTER))
+                    .text_color(rgb(if embedded { EMBEDDED_COUNTER } else { COUNTER }))
                     .child(counter),
             )
     }

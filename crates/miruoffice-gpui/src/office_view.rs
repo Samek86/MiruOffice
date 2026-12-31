@@ -253,6 +253,7 @@ impl OfficeView {
                         view.set_display_list(list);
                         view.set_images(pending.images);
                         view.set_auto_focus(!embedded);
+                        view.set_embedded(embedded);
                         cx.notify();
                     });
                 } else {
@@ -260,6 +261,7 @@ impl OfficeView {
                         let mut view = SlideView::new(list, cx);
                         view.set_images(pending.images);
                         view.set_auto_focus(!embedded);
+                        view.set_embedded(embedded);
                         view
                     });
                     self.slide_view = Some(view);
