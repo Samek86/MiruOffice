@@ -24,6 +24,13 @@ repository = "https://github.com/Samek86/MiruOffice"
 [workspace.lints.clippy]
 all = "warn"
 
+[profile.dev]
+# Line numbers are enough for panics/backtraces; full debug info bloats target/.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
