@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Render,
     RenderImage, ScrollEvent, Styled, Window, canvas, div, fill, point, px, rgb, size,
 };
 use miruoffice_core::DisplayList;
@@ -16,6 +16,7 @@ use crate::paint::{ImageTable, decode_image, paint_page};
 use crate::selection::{
     Selection, handle_key, hit_test, paint_selection, run_selection, word_selection,
 };
+use crate::zoom::{ctrl_wheel_zoom, pinch_zoom, stepped_zoom, zoom_key};
 
 const BACKDROP: u32 = 0x2b2b2b;
 const COUNTER: u32 = 0xf0f0f0;
@@ -112,6 +113,15 @@ impl SlideView {
         self.zoom = zoom.clamp(0.25, 8.0);
     }
 
+    /// Keyboard zoom: `Some(steps)` for Ctrl+= / Ctrl+-, `None` for Ctrl+0
+    /// (back to fitting the slide).
+    pub fn zoom_by_steps(&mut self, steps: Option<i32>) {
+        self.zoom = match steps {
+            Some(steps) => stepped_zoom(self.zoom, steps, 0.25),
+            None => 1.0,
+        };
+    }
+
     /// Whether rendering takes the keyboard. A host embedding the view in a
     /// preview pane turns this off, so the pane never traps the host list's
     /// arrows and Space; clicking the slide still focuses it.
@@ -198,10 +208,9 @@ impl Render for SlideView {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control {
-                    if delta.y > Pixels::ZERO {
-                        this.zoom = (this.zoom * 1.1).min(8.0);
-                    } else if delta.y < Pixels::ZERO {
-                        this.zoom = (this.zoom / 1.1).max(0.25);
+                    // Ctrl+wheel up zooms in, down zooms out (zoom.rs).
+                    if let Some(zoom) = ctrl_wheel_zoom(this.zoom, delta.y.as_f32(), 0.25) {
+                        this.zoom = zoom;
                     }
                     cx.notify();
                 } else {
@@ -222,6 +231,11 @@ impl Render for SlideView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let control =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if control && let Some(steps) = zoom_key(event.keystroke.key.as_str()) {
+                    this.zoom_by_steps(steps);
+                    cx.notify();
+                    return;
+                }
                 if handle_key(
                     &mut this.selection,
                     &this.display_list,
@@ -245,6 +259,10 @@ impl Render for SlideView {
                     }
                     _ => return,
                 }
+                cx.notify();
+            }))
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                this.zoom = pinch_zoom(this.zoom, event.delta, 0.25);
                 cx.notify();
             }))
             .on_mouse_down(

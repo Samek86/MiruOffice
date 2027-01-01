@@ -8,6 +8,12 @@
 //! sheets, or PowerPoint slides internally. Zoom, scroll, sheet tabs, slide
 //! navigation, and text selection (drag, Ctrl+C / Ctrl+A) stay inside.
 //!
+//! Zoom rule (user instruction, repeated): every format zooms in the
+//! preview pane, Quick Look, and the full viewer window alike, and
+//! Ctrl+wheel up zooms in while Ctrl+wheel down zooms out. Pinch and
+//! Ctrl+= / Ctrl+- / Ctrl+0 zoom the same way. See `zoom.rs`; do not
+//! reimplement the sign per view.
+//!
 //! ```rust,no_run
 //! use gpui::{prelude::*, Context, IntoElement, ParentElement, Render, Styled, Window, div};
 //! use miruoffice_gpui::open_document;
@@ -99,6 +105,7 @@ mod selection;
 mod sheet_view;
 mod slide_view;
 mod tabs;
+mod zoom;
 
 pub use load::referenced_sheets;
 pub use measure::GpuiMeasurer;

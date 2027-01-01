@@ -117,6 +117,44 @@ impl OfficeView {
         Some((view.slide_index(), view.slide_count()))
     }
 
+    /// Current zoom of whichever surface is showing (1.0 while loading or
+    /// on error). For Word this is the painted zoom, fit included.
+    pub fn zoom(&self, cx: &App) -> f32 {
+        if let Some(view) = &self.page_view {
+            view.read(cx).zoom()
+        } else if let Some(view) = &self.slide_view {
+            view.read(cx).zoom()
+        } else if let Some(state) = &self.sheet {
+            state.view.read(cx).zoom()
+        } else {
+            1.0
+        }
+    }
+
+    /// Keyboard zoom for a host whose keys reach it before the document
+    /// (Quick Look): `Some(steps)` for Ctrl+= / Ctrl+-, `None` for Ctrl+0.
+    /// Ctrl+wheel and pinch zoom inside the surface itself — wheel up
+    /// zooms in, down zooms out, for Excel, PowerPoint, and Word alike.
+    pub fn zoom_by_steps(&mut self, steps: Option<i32>, cx: &mut Context<Self>) {
+        if let Some(view) = &self.page_view {
+            view.update(cx, |view, cx| {
+                view.zoom_by_steps(steps);
+                cx.notify();
+            });
+        } else if let Some(view) = &self.slide_view {
+            view.update(cx, |view, cx| {
+                view.zoom_by_steps(steps);
+                cx.notify();
+            });
+        } else if let Some(state) = &self.sheet {
+            state.view.update(cx, |view, cx| {
+                view.zoom_by_steps(steps);
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     /// Shows slide `index` (clamped). False when this is not a laid-out
     /// presentation.
     pub fn go_to_slide(&mut self, index: usize, cx: &mut Context<Self>) -> bool {

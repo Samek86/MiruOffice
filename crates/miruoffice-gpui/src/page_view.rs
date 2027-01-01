@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui::{
     App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PinchEvent, Render,
     RenderImage, ScrollEvent, Styled, Window, canvas, div, fill, point, px, rgb, size,
 };
 use miruoffice_core::DisplayList;
@@ -16,6 +16,7 @@ use crate::paint::{ImageTable, decode_image, paint_page};
 use crate::selection::{
     Selection, handle_key, hit_test, paint_selection, run_selection, word_selection,
 };
+use crate::zoom::{ctrl_wheel_zoom, pinch_zoom, stepped_zoom, zoom_key};
 
 const PAGE_GAP: f32 = 24.0;
 const BACKDROP: u32 = 0x6b6b6b;
@@ -99,13 +100,30 @@ impl PageView {
             .map(|sel| sel.text(&self.display_list, false))
     }
 
+    /// The zoom actually painted (the fit while fitting, else the set zoom).
     pub fn zoom(&self) -> f32 {
-        self.zoom
+        self.effective_zoom()
     }
 
     pub fn set_zoom(&mut self, zoom: f32) {
         self.zoom = zoom.clamp(0.1, 8.0);
         self.user_zoomed = true;
+    }
+
+    /// Keyboard zoom: `Some(steps)` for Ctrl+= / Ctrl+-, `None` for Ctrl+0
+    /// (back to fitting the pane, or 100% when not fitting).
+    pub fn zoom_by_steps(&mut self, steps: Option<i32>) {
+        match steps {
+            Some(steps) => {
+                self.zoom = stepped_zoom(self.effective_zoom(), steps, 0.1);
+                self.user_zoomed = true;
+            }
+            None => {
+                self.zoom = 1.0;
+                self.user_zoomed = false;
+            }
+        }
+        self.clamp_scroll();
     }
 
     /// Whether rendering takes the keyboard (off when embedded in a preview pane).
@@ -230,6 +248,11 @@ impl Render for PageView {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let control =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                if control && let Some(steps) = zoom_key(event.keystroke.key.as_str()) {
+                    this.zoom_by_steps(steps);
+                    cx.notify();
+                    return;
+                }
                 if handle_key(
                     &mut this.selection,
                     &this.display_list,
@@ -244,13 +267,11 @@ impl Render for PageView {
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(16.0));
                 if event.modifiers.control {
-                    // Wheel up (positive y) zooms in, down zooms out.
-                    let base = this.effective_zoom();
-                    if delta.y > Pixels::ZERO {
-                        this.zoom = (base * 1.1).min(8.0);
-                        this.user_zoomed = true;
-                    } else if delta.y < Pixels::ZERO {
-                        this.zoom = (base / 1.1).max(0.1);
+                    // Ctrl+wheel up zooms in, down zooms out (zoom.rs).
+                    if let Some(zoom) =
+                        ctrl_wheel_zoom(this.effective_zoom(), delta.y.as_f32(), 0.1)
+                    {
+                        this.zoom = zoom;
                         this.user_zoomed = true;
                     }
                     this.clamp_scroll();
@@ -260,6 +281,12 @@ impl Render for PageView {
                     this.scroll_y -= delta.y.as_f32() / zoom;
                     this.clamp_scroll();
                 }
+                cx.notify();
+            }))
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, cx| {
+                this.zoom = pinch_zoom(this.effective_zoom(), event.delta, 0.1);
+                this.user_zoomed = true;
+                this.clamp_scroll();
                 cx.notify();
             }))
             .on_mouse_down(

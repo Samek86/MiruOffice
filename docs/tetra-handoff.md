@@ -73,6 +73,15 @@ pub fn open_document(
   encryption, and disabled-legacy failures so the host can fall back.
 - `OfficeView` owns `SheetView` / `PageView` / `SlideView`. Zoom, scroll,
   sheet tabs, and slide keys/clicks stay inside the entity.
+- **Zoom rule (user instruction, repeated 2027-01-01):** Excel, PowerPoint,
+  and Word must zoom in the preview pane, Quick Look, and the full
+  "open in Tetra" window alike. **Ctrl+wheel up zooms in, Ctrl+wheel down
+  zooms out** (GPUI delta is positive upward); pinch spread and Ctrl+= zoom
+  in, pinch close and Ctrl+- zoom out, Ctrl+0 resets. All three views go
+  through `crates/miruoffice-gpui/src/zoom.rs` — never reimplement the sign
+  per view. A host that intercepts Ctrl+= / Ctrl+- / Ctrl+0 before the
+  document (Quick Look) must forward them to `OfficeView::zoom_by_steps`;
+  Ctrl+wheel and pinch must be let through to the entity, not swallowed.
 - `SheetView`, `PageView`, and `SlideView` stay public.
 
 Minimal host usage is in `crates/miruoffice-gpui/src/lib.rs` rustdoc and in
