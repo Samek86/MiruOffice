@@ -478,6 +478,106 @@ fn merged_cells_hide_internal_gridlines() {
 }
 
 #[test]
+fn merged_outline_uses_perimeter_cells() {
+    // Excel stores a merged range's outline on the covered perimeter
+    // cells: the origin carries left/top/bottom, the rightmost covered
+    // cell carries the right edge. Drawing only the origin's border
+    // dropped the right outline of the merged cell.
+    let edge = || {
+        Some(xlsx_model::BorderEdge {
+            style: "thin".into(),
+            color: Some("#808080".into()),
+        })
+    };
+    let mut ws = blank_sheet();
+    ws.show_gridlines = false;
+    let mut cells = vec![
+        text_cell(1, 1, "value"),
+        text_cell(1, 2, ""),
+        text_cell(1, 3, ""),
+    ];
+    for (cell, style) in cells.iter_mut().zip([1, 2, 3]) {
+        cell.style_index = Some(style);
+    }
+    ws.rows.push(row_with(1, cells));
+    ws.merge_cells.push(MergeCell {
+        top: 1,
+        left: 1,
+        bottom: 1,
+        right: 3,
+    });
+    let styles = Styles {
+        fonts: vec![Font {
+            size: 11.0,
+            name: Some("Calibri".into()),
+            ..Font::default()
+        }],
+        fills: vec![xlsx_model::Fill::default()],
+        borders: vec![
+            xlsx_model::Border::default(),
+            xlsx_model::Border {
+                left: edge(),
+                top: edge(),
+                bottom: edge(),
+                ..xlsx_model::Border::default()
+            },
+            xlsx_model::Border {
+                top: edge(),
+                bottom: edge(),
+                ..xlsx_model::Border::default()
+            },
+            xlsx_model::Border {
+                right: edge(),
+                top: edge(),
+                bottom: edge(),
+                ..xlsx_model::Border::default()
+            },
+        ],
+        cell_xfs: (0..4)
+            .map(|border_id| CellXf {
+                border_id,
+                font_id: 0,
+                ..CellXf::default()
+            })
+            .collect(),
+        num_fmts: Vec::new(),
+        dxfs: Vec::new(),
+    };
+    let (list, _) = layout_sheet_with(
+        &ws,
+        &ApproxMeasurer,
+        LayoutContext {
+            styles: Some(&styles),
+            shared_strings: &[],
+            other_sheets: &[],
+        },
+    );
+    let grid = SheetGrid::build(&ws, &ApproxMeasurer);
+    let right_x = grid.col_left(3) + grid.col_width(3);
+    let height = grid.row_height(1);
+    let vertical_at = |x: f32| {
+        list.pages[0].commands.iter().any(|cmd| match cmd {
+            DrawCmd::Line { from, to, .. } => {
+                (from.x - x).abs() < 0.01
+                    && (to.x - x).abs() < 0.01
+                    && from.y.abs() < 0.01
+                    && (to.y - height).abs() < 0.01
+            }
+            _ => false,
+        })
+    };
+    assert!(
+        vertical_at(right_x),
+        "merged right outline should be drawn at x={right_x}"
+    );
+    assert!(vertical_at(0.0), "merged left outline should be drawn");
+    assert!(
+        !vertical_at(grid.col_left(2)) && !vertical_at(grid.col_left(3)),
+        "interior verticals of the merge should stay hidden"
+    );
+}
+
+#[test]
 fn double_border_draws_two_strokes() {
     let mut ws = blank_sheet();
     ws.rows.push(row_with(1, vec![text_cell(1, 1, "x")]));

@@ -179,85 +179,208 @@ pub fn draw_borders(
     grid: &SheetGrid,
     lookup: &StyleLookup<'_>,
 ) {
-    for_each_origin_cell(ws, |_row, _col, cell, rect_rows| {
-        let rect = grid.range_rect(rect_rows.0, rect_rows.1, rect_rows.2, rect_rows.3);
-        if rect.width <= 0.0 || rect.height <= 0.0 {
-            return;
+    // A merged range's outline is stored per covered cell, not on the
+    // origin: Excel writes the right edge on the rightmost covered cell,
+    // the bottom edge on the bottom row, and so on, while the origin
+    // typically carries only its left/top (and, for a one-row merge,
+    // bottom) edges. Drawing only the origin's border over the merged
+    // rect therefore dropped the right (and multi-row bottom) outline.
+    // Draw each stored cell's edges that lie on its merge's perimeter,
+    // segment by segment; interior edges of covered cells stay hidden.
+    // Stored-cell counts per merge side, for the origin-only fallback
+    // below: [left, right, top, bottom].
+    let mut side_cells = vec![[0u32; 4]; ws.merge_cells.len()];
+    for row in &ws.rows {
+        for cell in &row.cells {
+            let merge_idx = ws.merge_cells.iter().position(|m| {
+                cell.row >= m.top
+                    && cell.row <= m.bottom
+                    && cell.col >= m.left
+                    && cell.col <= m.right
+            });
+            let (rect, sides) = match merge_idx {
+                Some(idx) => {
+                    let m = &ws.merge_cells[idx];
+                    let sides = [
+                        cell.col == m.left,
+                        cell.col == m.right,
+                        cell.row == m.top,
+                        cell.row == m.bottom,
+                    ];
+                    for (count, on_side) in side_cells[idx].iter_mut().zip(sides) {
+                        if on_side {
+                            *count += 1;
+                        }
+                    }
+                    (grid.cell_rect(cell.row, cell.col), sides)
+                }
+                None => (grid.cell_rect(cell.row, cell.col), [true; 4]),
+            };
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let Some(border) = resolved_border(ws, lookup, cell) else {
+                continue;
+            };
+            if sides[0] {
+                stroke_edge(
+                    cmds,
+                    border.left.as_ref(),
+                    rect.origin,
+                    Point {
+                        x: rect.origin.x,
+                        y: rect.bottom(),
+                    },
+                );
+            }
+            if sides[1] {
+                stroke_edge(
+                    cmds,
+                    border.right.as_ref(),
+                    Point {
+                        x: rect.right(),
+                        y: rect.origin.y,
+                    },
+                    Point {
+                        x: rect.right(),
+                        y: rect.bottom(),
+                    },
+                );
+            }
+            if sides[2] {
+                stroke_edge(
+                    cmds,
+                    border.top.as_ref(),
+                    rect.origin,
+                    Point {
+                        x: rect.right(),
+                        y: rect.origin.y,
+                    },
+                );
+            }
+            if sides[3] {
+                stroke_edge(
+                    cmds,
+                    border.bottom.as_ref(),
+                    Point {
+                        x: rect.origin.x,
+                        y: rect.bottom(),
+                    },
+                    Point {
+                        x: rect.right(),
+                        y: rect.bottom(),
+                    },
+                );
+            }
+            // Diagonals belong to the origin (or the single cell) and span
+            // the whole merged rect.
+            let is_origin = merge_idx.is_none_or(|idx| {
+                let m = &ws.merge_cells[idx];
+                cell.row == m.top && cell.col == m.left
+            });
+            if is_origin {
+                let rect = match merge_idx {
+                    Some(idx) => {
+                        let m = &ws.merge_cells[idx];
+                        grid.range_rect(m.top, m.left, m.bottom, m.right)
+                    }
+                    None => rect,
+                };
+                if let Some(edge) = border.diagonal_up.as_ref() {
+                    stroke_edge(
+                        cmds,
+                        Some(edge),
+                        Point {
+                            x: rect.origin.x,
+                            y: rect.bottom(),
+                        },
+                        Point {
+                            x: rect.right(),
+                            y: rect.origin.y,
+                        },
+                    );
+                }
+                if let Some(edge) = border.diagonal_down.as_ref() {
+                    stroke_edge(
+                        cmds,
+                        Some(edge),
+                        rect.origin,
+                        Point {
+                            x: rect.right(),
+                            y: rect.bottom(),
+                        },
+                    );
+                }
+            }
         }
-        let Some(cell) = cell else {
-            return;
+    }
+    // Some producers store only the origin cell, with the full outline on
+    // it and no covered cells at all. When a side has no stored cells
+    // beyond the origin, fall back to the origin's edge for that side so
+    // those files keep their outline.
+    for (idx, m) in ws.merge_cells.iter().enumerate() {
+        let Some(origin) = find_cell(ws, m.top, m.left) else {
+            continue;
         };
-        let Some(border) = resolved_border(ws, lookup, cell) else {
-            return;
+        let Some(border) = resolved_border(ws, lookup, origin) else {
+            continue;
         };
-        stroke_edge(
-            cmds,
-            border.left.as_ref(),
-            rect.origin,
-            Point {
-                x: rect.origin.x,
-                y: rect.bottom(),
-            },
-        );
-        stroke_edge(
-            cmds,
-            border.right.as_ref(),
-            Point {
-                x: rect.right(),
-                y: rect.origin.y,
-            },
-            Point {
-                x: rect.right(),
-                y: rect.bottom(),
-            },
-        );
-        stroke_edge(
-            cmds,
-            border.top.as_ref(),
-            rect.origin,
-            Point {
-                x: rect.right(),
-                y: rect.origin.y,
-            },
-        );
-        stroke_edge(
-            cmds,
-            border.bottom.as_ref(),
-            Point {
-                x: rect.origin.x,
-                y: rect.bottom(),
-            },
-            Point {
-                x: rect.right(),
-                y: rect.bottom(),
-            },
-        );
-        if let Some(edge) = border.diagonal_up.as_ref() {
+        let rect = grid.range_rect(m.top, m.left, m.bottom, m.right);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            continue;
+        }
+        let counts = side_cells[idx];
+        if counts[0] <= 1 && m.bottom > m.top {
             stroke_edge(
                 cmds,
-                Some(edge),
+                border.left.as_ref(),
+                rect.origin,
                 Point {
                     x: rect.origin.x,
                     y: rect.bottom(),
                 },
+            );
+        }
+        if counts[1] == 0 || (counts[1] <= 1 && m.bottom > m.top) {
+            stroke_edge(
+                cmds,
+                border.right.as_ref(),
+                Point {
+                    x: rect.right(),
+                    y: rect.origin.y,
+                },
+                Point {
+                    x: rect.right(),
+                    y: rect.bottom(),
+                },
+            );
+        }
+        if counts[2] <= 1 && m.right > m.left {
+            stroke_edge(
+                cmds,
+                border.top.as_ref(),
+                rect.origin,
                 Point {
                     x: rect.right(),
                     y: rect.origin.y,
                 },
             );
         }
-        if let Some(edge) = border.diagonal_down.as_ref() {
+        if counts[3] == 0 || (counts[3] <= 1 && m.right > m.left) {
             stroke_edge(
                 cmds,
-                Some(edge),
-                rect.origin,
+                border.bottom.as_ref(),
+                Point {
+                    x: rect.origin.x,
+                    y: rect.bottom(),
+                },
                 Point {
                     x: rect.right(),
                     y: rect.bottom(),
                 },
             );
         }
-    });
+    }
 }
 
 pub fn draw_text(
